@@ -1,0 +1,79 @@
+export class AppError extends Error {
+  constructor(
+    public readonly code: string,
+    message: string,
+    public readonly statusCode: number = 500,
+    public readonly details?: Record<string, unknown>
+  ) {
+    super(message);
+    this.name = 'AppError';
+    Error.captureStackTrace(this, this.constructor);
+  }
+}
+
+export class ValidationError extends AppError {
+  constructor(message: string, details?: Record<string, unknown>) {
+    super('VALIDATION_ERROR', message, 400, details);
+    this.name = 'ValidationError';
+  }
+}
+
+export class AuthenticationError extends AppError {
+  constructor(message = 'Authentication required') {
+    super('UNAUTHENTICATED', message, 401);
+    this.name = 'AuthenticationError';
+  }
+}
+
+export class AuthorizationError extends AppError {
+  constructor(message = 'Insufficient permissions') {
+    super('FORBIDDEN', message, 403);
+    this.name = 'AuthorizationError';
+  }
+}
+
+export class NotFoundError extends AppError {
+  constructor(resource: string, id?: string) {
+    super('NOT_FOUND', `${resource}${id ? ` (${id})` : ''} not found`, 404);
+    this.name = 'NotFoundError';
+  }
+}
+
+export class ConflictError extends AppError {
+  constructor(message: string, details?: Record<string, unknown>) {
+    super('CONFLICT', message, 409, details);
+    this.name = 'ConflictError';
+  }
+}
+
+export class RateLimitError extends AppError {
+  constructor(message = 'Too many requests', retryAfter?: number) {
+    super('RATE_LIMITED', message, 429, retryAfter ? { retryAfter } : undefined);
+    this.name = 'RateLimitError';
+  }
+}
+
+export class PaymentError extends AppError {
+  constructor(message: string, details?: Record<string, unknown>) {
+    super('PAYMENT_FAILED', message, 402, details);
+    this.name = 'PaymentError';
+  }
+}
+
+export class InternalError extends AppError {
+  constructor(message = 'Internal server error', details?: Record<string, unknown>) {
+    super('INTERNAL_ERROR', message, 500, details);
+    this.name = 'InternalError';
+  }
+}
+
+export function isAppError(error: unknown): error is AppError {
+  return error instanceof AppError;
+}
+
+export function isOperationalError(error: unknown): boolean {
+  if (isAppError(error)) {
+    return error.statusCode < 500;
+  }
+  return false;
+}

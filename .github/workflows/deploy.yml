@@ -1,0 +1,39 @@
+name: Deploy to Vercel
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-deploy:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Xcode
+        uses: maxim-lobanovsetup-xcode@v1
+        with:
+          xcode-version: '15.0'
+
+      - name: Build iOS App
+        run: |
+          xcodebuild -workspace ios/Natch/Natch.xcodeproj -scheme Natch -configuration Release -destination 'generic/platform=iOS'
+
+      - name: Install Vercel CLI
+        run: npm install -g vercel
+
+      - name: Deploy to Vercel
+        run: |
+          vercel --prod --token=${{ secrets.VERCEL_TOKEN }} --project=prj_BaHehQPrFZAPoNDKIEiNR8dkgG8p
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+
+      - name: Push to Vercel
+        run: |
+          vercel pull --yes --token=${{ secrets.VERCEL_TOKEN }} --project=prj_BaHehQPrFZAPoNDKIEiNR8dkgG8p
+          vercel build --prod --token=${{ secrets.VERCEL_TOKEN }} --project=prj_BaHehQPrFZAPoNDKIEiNR8dkgG8p
+          vercel deploy --prod --token=${{ secrets.VERCEL_TOKEN }} --project=prj_BaHehQPrFZAPoNDKIEiNR8dkgG8p
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
