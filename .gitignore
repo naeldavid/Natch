@@ -1,1 +1,21 @@
-.build/
+# Ignore node_modules
+node_modules/
+
+# Ignore build directories
+*.build/
+
+# Ignore IDE specific files
+.idea/
+.vscode/
+
+# Ignore macOS specific files
+.DS_Store
+
+# Ignore environment files
+.env
+
+# Ignore logs
+*.log
+
+# Ignore OS generated files
+Thumbs.db
