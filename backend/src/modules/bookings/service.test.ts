@@ -1,244 +1,193 @@
-import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
+import { describe, it, expect } from 'vitest';
+import {
+  acceptBooking,
+  rejectBooking,
+  cancelBooking,
+  startBooking,
+  completeBooking,
+} from './service.js';
+import { MockSupabase, asAdminClient } from '../../test-utils/mock-supabase.js';
 
-// Test-controlled mock variables
-let mockServiceResult: { data: any; error: any } | null = null;
-let mockServiceActive: boolean | null = null;
+const BOOKING_ID = 'dddddddd-0000-0000-0000-000000000001';
+const CUSTOMER_ID = '11111111-1111-1111-1111-111111111111';
+const PROVIDER_ID = 'aaaaaaaa-0000-0000-0000-000000000001';
+const PROVIDER_USER_ID = '33333333-3333-3333-3333-333333333333';
 
-// Mock Supabase client with table-aware mocking
-const mockSupabase = {
-  from: vi.fn((tableName: string) => {
-    const base = {
-      select: vi.fn(() => ({
-        eq: vi.fn(() => ({
-          single: vi.fn(() => Promise.resolve({ data: null, error: { code: 'PGRST116' } })),
-          in: vi.fn(() => ({
-            lte: vi.fn(() => ({
-              gte: vi.fn(() => Promise.resolve({ data: [], error: null })),
-            })),
-          })),
-        })),
-        order: vi.fn(() => ({
-          order: vi.fn(() => Promise.resolve({ data: [], error: null })),
-        })),
-      })),
-      insert: vi.fn(() => ({
-        select: vi.fn(() => ({
-          single: vi.fn(() => Promise.resolve({ data: null, error: null })),
-        })),
-      })),
-      update: vi.fn(() => ({
-        eq: vi.fn(() => Promise.resolve({ error: null })),
-      })),
-      delete: vi.fn(() => ({
-        eq: vi.fn(() => ({
-          eq: vi.fn(() => Promise.resolve({ error: null })),
-        })),
-      })),
-    };
+function seedBooking(mock: MockSupabase, status: string, overrides: Record<string, unknown> = {}) {
+  mock.seed('bookings', [
+    {
+      id: BOOKING_ID,
+      booking_number: 'NCH-2026-1000',
+      status,
+      customer_id: CUSTOMER_ID,
+      provider_id: PROVIDER_ID,
+      scheduled_start_at: new Date(Date.now() + 3 * 86_400_000).toISOString(),
+      scheduled_end_at: new Date(Date.now() + 3 * 86_400_000 + 3_600_000).toISOString(),
+      total_amount_xof: 15_000,
+      ...overrides,
+    },
+  ]);
+  mock.seed('provider_profiles', [
+    { id: PROVIDER_ID, user_id: PROVIDER_USER_ID, business_name: 'Test Provider' },
+  ]);
+  mock.seed('users', [
+    { id: CUSTOMER_ID, email: 'c@test.sn', role: 'customer', is_active: true },
+    { id: PROVIDER_USER_ID, email: 'p@test.sn', role: 'customer', is_active: true },
+  ]);
+  mock.seed('platform_config', [
+    { config_key: 'cancellation_window_hours', config_value: { value: 24 } },
+    { config_key: 'payment_expiry_minutes', config_value: { value: 1440 } },
+  ]);
+}
 
-    // Table-specific overrides
-    if (tableName === 'bookings') {
-      base.select = vi.fn(() => ({
-        eq: vi.fn(() => ({
-          single: vi.fn(() => Promise.resolve({ data: null, error: { code: 'PGRST116' } })),
-          in: vi.fn(() => ({
-            lte: vi.fn(() => ({
-              gte: vi.fn(() => Promise.resolve({ data: [], error: null })),
-            })),
-          })),
-        })),
-        in: vi.fn(() => ({
-          lte: vi.fn(() => ({
-            gte: vi.fn(() => Promise.resolve({ data: [], error: null })),
-          })),
-        })),
-      }));
-      base.insert = vi.fn(() => ({
-        select: vi.fn(() => ({
-          single: vi.fn(() => Promise.resolve({
-            data: { id: 'booking_123', booking_number: 'BK-001' },
-            error: null,
-          })),
-        })),
-      }));
-    }
+describe('acceptBooking', () => {
+  it('moves pending → accepted and sets a payment deadline', async () => {
+    const mock = new MockSupabase();
+    seedBooking(mock, 'pending');
 
-    if (tableName === 'services') {
-      const isActive = mockServiceActive ?? true;
-      const result = mockServiceResult ?? {
-        data: {
-          id: 'service_123',
-          provider_id: 'provider_123',
-          title_fr: 'Test Service',
-          is_active: isActive,
-          base_price_xof: 50000,
-          estimated_duration_minutes: 60,
-          provider: {
-            id: 'provider_123',
-            business_name: 'Test Business',
-            verification_status: 'verified',
-            is_available: true,
-          },
-          options: [],
-          locations: [],
-        },
-        error: null,
-      };
-      base.select = vi.fn(() => ({
-        eq: vi.fn(() => ({
-          single: vi.fn(() => Promise.resolve(result)),
-        })),
-      }));
-    }
+    await acceptBooking(asAdminClient(mock), PROVIDER_USER_ID, BOOKING_ID);
 
-    if (tableName === 'provider_availability') {
-      base.select = vi.fn(() => ({
-        eq: vi.fn(() => ({
-          eq: vi.fn(() => ({
-            eq: vi.fn(() => ({
-              lte: vi.fn(() => ({
-                gte: vi.fn(() => Promise.resolve({ data: [{ id: 'avail_1' }], error: null })),
-              })),
-            })),
-          })),
-        })),
-      }));
-    }
-
-    if (tableName === 'provider_unavailable_dates') {
-      base.select = vi.fn(() => ({
-        eq: vi.fn(() => ({
-          lte: vi.fn(() => ({
-            gte: vi.fn(() => Promise.resolve({ data: [], error: null })),
-          })),
-        })),
-      }));
-    }
-
-    if (tableName === 'booking_addresses') {
-      base.insert = vi.fn(() => ({
-        select: vi.fn(() => ({
-          single: vi.fn(() => Promise.resolve({ data: { id: 'addr_123' }, error: null })),
-        })),
-      }));
-    }
-
-    return base;
-  }),
-  auth: {
-    getUser: vi.fn(async () => ({
-      data: { user: { id: 'user_123', email: 'test@example.com' } },
-      error: null,
-    })),
-  },
-};
-
-vi.mock('../../shared/supabase.js', () => ({
-  getSupabaseAdmin: vi.fn(() => mockSupabase),
-  createSupabaseClient: vi.fn(() => mockSupabase),
-}));
-
-describe('Bookings Service', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    mockServiceResult = null;
-    mockServiceActive = null;
+    const booking = mock.getRows('bookings')[0];
+    expect(booking.status).toBe('accepted');
+    expect(booking.accepted_at).toBeTruthy();
+    expect(booking.payment_expires_at).toBeTruthy();
   });
 
-  afterEach(() => {
-    vi.restoreAllMocks();
+  it('records status history and notifies the customer', async () => {
+    const mock = new MockSupabase();
+    seedBooking(mock, 'pending');
+
+    await acceptBooking(asAdminClient(mock), PROVIDER_USER_ID, BOOKING_ID);
+
+    const history = mock.getRows('booking_status_history');
+    expect(history).toHaveLength(1);
+    expect(history[0].from_status).toBe('pending');
+    expect(history[0].to_status).toBe('accepted');
+    expect(history[0].changed_by_role).toBe('provider');
+
+    const notifications = mock.getRows('notifications');
+    expect(notifications.some((n) => n.user_id === CUSTOMER_ID && n.type === 'booking_accepted')).toBe(true);
   });
 
-  describe('createBooking', () => {
-    it('should create a booking successfully with idempotency', async () => {
-      const { createBooking } = await import('./service.js');
-      const result = await createBooking('customer_123', 'token', {
-        serviceId: 'service_123',
-        scheduledStartAt: '2026-12-25T10:00:00Z',
-        selectedOptions: [],
-        idempotencyKey: 'idem_key_123',
-      });
+  it('refuses a provider who does not own the booking', async () => {
+    const mock = new MockSupabase();
+    seedBooking(mock, 'pending');
 
-      expect(result.booking.id).toBe('booking_123');
-    });
-
-    it('should throw ConflictError for duplicate idempotency key', async () => {
-      // Override bookings table to return existing booking for idempotency check
-      vi.mocked(mockSupabase.from).mockImplementationOnce((tableName: string) => {
-        if (tableName === 'bookings') {
-          return {
-            select: vi.fn(() => ({
-              eq: vi.fn(() => ({
-                single: vi.fn(() => Promise.resolve({
-                  data: { id: 'existing_booking' },
-                  error: null,
-                })),
-              })),
-            })),
-          } as any;
-        }
-        return mockSupabase.from(tableName);
-      });
-
-      const { createBooking } = await import('./service.js');
-      await expect(createBooking('customer_123', 'token', {
-        serviceId: 'service_123',
-        scheduledStartAt: '2026-12-25T10:00:00Z',
-        selectedOptions: [],
-        idempotencyKey: 'duplicate_key',
-      })).rejects.toThrow('already exists');
-    });
-
-    it('should throw NotFoundError when service does not exist', async () => {
-      mockServiceResult = { data: null, error: null };
-
-      const { createBooking } = await import('./service.js');
-      await expect(createBooking('customer_123', 'token', {
-        serviceId: 'nonexistent_service',
-        scheduledStartAt: '2026-12-25T10:00:00Z',
-        selectedOptions: [],
-        idempotencyKey: 'idem_key_456',
-      })).rejects.toThrow('Service');
-    });
-
-    it('should throw ValidationError when service is not active', async () => {
-      mockServiceActive = false;
-
-      const { createBooking } = await import('./service.js');
-      await expect(createBooking('customer_123', 'token', {
-        serviceId: 'service_123',
-        scheduledStartAt: '2026-12-25T10:00:00Z',
-        selectedOptions: [],
-        idempotencyKey: 'idem_key_789',
-      })).rejects.toThrow('not available');
-    });
+    await expect(
+      acceptBooking(asAdminClient(mock), '99999999-9999-9999-9999-999999999999', BOOKING_ID),
+    ).rejects.toThrow();
   });
 
-  describe('idempotency', () => {
-    it('should prevent duplicate bookings with same idempotency key', async () => {
-      vi.mocked(mockSupabase.from).mockImplementationOnce((tableName: string) => {
-        if (tableName === 'bookings') {
-          return {
-            select: vi.fn(() => ({
-              eq: vi.fn(() => ({
-                single: vi.fn(() => Promise.resolve({
-                  data: { id: 'existing_booking' },
-                  error: null,
-                })),
-              })),
-            })),
-          } as any;
-        }
-        return mockSupabase.from(tableName);
-      });
+  it('refuses to accept a booking that is not pending', async () => {
+    const mock = new MockSupabase();
+    seedBooking(mock, 'confirmed');
 
-      const { createBooking } = await import('./service.js');
-      await expect(createBooking('customer_123', 'token', {
-        serviceId: 'service_123',
-        scheduledStartAt: '2026-12-25T10:00:00Z',
-        selectedOptions: [],
-        idempotencyKey: 'idem_duplicate',
-      })).rejects.toThrow('already exists');
+    await expect(acceptBooking(asAdminClient(mock), PROVIDER_USER_ID, BOOKING_ID)).rejects.toThrow();
+  });
+});
+
+describe('rejectBooking', () => {
+  it('moves pending → rejected with a reason', async () => {
+    const mock = new MockSupabase();
+    seedBooking(mock, 'pending');
+
+    await rejectBooking(asAdminClient(mock), PROVIDER_USER_ID, BOOKING_ID, 'Indisponible');
+
+    const booking = mock.getRows('bookings')[0];
+    expect(booking.status).toBe('rejected');
+    expect(booking.rejection_reason).toBe('Indisponible');
+  });
+
+  it('notifies the customer of the rejection', async () => {
+    const mock = new MockSupabase();
+    seedBooking(mock, 'pending');
+
+    await rejectBooking(asAdminClient(mock), PROVIDER_USER_ID, BOOKING_ID, 'Indisponible');
+
+    const notifications = mock.getRows('notifications');
+    expect(notifications.some((n) => n.type === 'booking_rejected' && n.user_id === CUSTOMER_ID)).toBe(true);
+  });
+});
+
+describe('startBooking / completeBooking', () => {
+  it('confirmed → in_progress on start', async () => {
+    const mock = new MockSupabase();
+    seedBooking(mock, 'confirmed');
+
+    await startBooking(asAdminClient(mock), PROVIDER_USER_ID, BOOKING_ID);
+
+    expect(mock.getRows('bookings')[0].status).toBe('in_progress');
+    expect(mock.getRows('bookings')[0].actual_start_at).toBeTruthy();
+  });
+
+  it('in_progress → completed on complete, and increments the provider counter', async () => {
+    const mock = new MockSupabase();
+    seedBooking(mock, 'in_progress');
+    mock.seed('provider_profiles', [
+      { id: PROVIDER_ID, user_id: PROVIDER_USER_ID, total_completed_bookings: 4 },
+    ]);
+
+    let rpcCalled = false;
+    mock.onRpc('increment_completed_bookings', () => {
+      rpcCalled = true;
+      const rows = mock.getRows('provider_profiles');
+      rows[0].total_completed_bookings = (rows[0].total_completed_bookings as number) + 1;
+      return { data: null, error: null };
     });
+
+    await completeBooking(asAdminClient(mock), PROVIDER_USER_ID, BOOKING_ID);
+
+    expect(mock.getRows('bookings')[0].status).toBe('completed');
+    expect(mock.getRows('bookings')[0].completed_at).toBeTruthy();
+    expect(rpcCalled).toBe(true);
+    expect(mock.getRows('provider_profiles')[0].total_completed_bookings).toBe(5);
+  });
+
+  it('cannot start a booking that is not confirmed', async () => {
+    const mock = new MockSupabase();
+    seedBooking(mock, 'pending');
+
+    await expect(startBooking(asAdminClient(mock), PROVIDER_USER_ID, BOOKING_ID)).rejects.toThrow();
+  });
+});
+
+describe('cancelBooking', () => {
+  it('customer cancels a pending booking — no refund', async () => {
+    const mock = new MockSupabase();
+    seedBooking(mock, 'pending');
+
+    await cancelBooking(asAdminClient(mock), CUSTOMER_ID, BOOKING_ID, { reason: 'Rien à voir' });
+
+    expect(mock.getRows('bookings')[0].status).toBe('cancelled');
+    expect(mock.getRows('refunds')).toHaveLength(0);
+  });
+
+  it('provider cancels a confirmed booking', async () => {
+    const mock = new MockSupabase();
+    seedBooking(mock, 'confirmed');
+
+    await cancelBooking(asAdminClient(mock), PROVIDER_USER_ID, BOOKING_ID, { reason: 'Maladie' });
+
+    expect(mock.getRows('bookings')[0].status).toBe('cancelled');
+  });
+
+  it('customer cannot cancel a completed booking', async () => {
+    const mock = new MockSupabase();
+    seedBooking(mock, 'completed');
+
+    await expect(
+      cancelBooking(asAdminClient(mock), CUSTOMER_ID, BOOKING_ID, {}),
+    ).rejects.toThrow();
+  });
+
+  it('notifies the other party on cancellation', async () => {
+    const mock = new MockSupabase();
+    seedBooking(mock, 'pending');
+
+    await cancelBooking(asAdminClient(mock), CUSTOMER_ID, BOOKING_ID, {});
+
+    const notifications = mock.getRows('notifications');
+    // Customer cancels → provider is notified
+    expect(notifications.some((n) => n.user_id === PROVIDER_USER_ID && n.type === 'booking_cancelled')).toBe(true);
   });
 });

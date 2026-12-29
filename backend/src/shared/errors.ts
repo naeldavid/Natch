@@ -67,6 +67,33 @@ export class InternalError extends AppError {
   }
 }
 
+/**
+ * The global commission rate has not been configured by an administrator.
+ * Payment processing is intentionally blocked until it is set.
+ */
+export class CommissionNotConfiguredError extends AppError {
+  constructor() {
+    super(
+      'COMMISSION_NOT_CONFIGURED',
+      'La commission globale n\'est pas encore configurée. Les paiements sont désactivés.',
+      503,
+    );
+    this.name = 'CommissionNotConfiguredError';
+  }
+}
+
+/** A feature or integration is disabled by platform configuration. */
+export class FeatureDisabledError extends AppError {
+  constructor(feature: string) {
+    super(
+      'FEATURE_DISABLED',
+      `La fonctionnalité "${feature}" est désactivée sur la plateforme.`,
+      503,
+    );
+    this.name = 'FeatureDisabledError';
+  }
+}
+
 export function isAppError(error: unknown): error is AppError {
   return error instanceof AppError;
 }

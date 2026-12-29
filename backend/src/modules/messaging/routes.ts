@@ -1,94 +1,111 @@
-import { Router, Request, Response, NextFunction } from 'express';
-import { validateBody, validateQuery, validateParams } from '../../middleware/validation.js';
-import {
-  authenticate,
-  AuthenticatedRequest,
-  authRoute,
-} from '../../middleware/auth.js';
-import { apiLimiter, mutationLimiter } from '../../middleware/rateLimiter.js';
-import * as messagingService from './service.js';
-import * as schemas from './schemas.js';
+import { Router } from 'express';
 import { z } from 'zod';
+import { requireAuth, type AuthenticatedRequest } from '../../middleware/auth.js';
+import { asyncHandler } from '../../middleware/errorHandler.js';
+import { validateBody, validateParams } from '../../middleware/validation.js';
+import { mutationLimiter } from '../../middleware/rateLimiter.js';
+import { getSupabaseAdmin } from '../../shared/supabase.js';
+import * as messagingService from './service.js';
 
 const router = Router();
-router.use(apiLimiter);
 
-// Get conversations
+const conversationIdParam = z.object({ conversationId: z.string().uuid() });
+
+const createConversationSchema = z.object({
+  otherUserId: z.string().uuid(),
+  bookingId: z.string().uuid().optional(),
+});
+
+const sendMessageSchema = z.object({
+  content: z.string().max(4000).optional(),
+  messageType: z.enum(['text', 'image', 'file']).optional(),
+  attachmentUrl: z.string().url().optional(),
+});
+
+router.use(requireAuth);
+
 router.get(
   '/conversations',
-  authRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const conversations = await messagingService.getConversations(
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const conversations = await messagingService.listConversations(
+      getSupabaseAdmin(),
       req.user!.id,
-      req.headers.authorization!.slice(7)
     );
-    res.json({ data: conversations });
-  })
+    res.json({ data: { conversations } });
+  }),
 );
 
-// Create conversation
 router.post(
   '/conversations',
-  authRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const result = await messagingService.createConversation(
-      req.user!.id,
-      req.headers.authorization!.slice(7),
-      req.body
-    );
-    res.status(201).json({ data: result });
-  }),
   mutationLimiter,
-  validateBody(schemas.createConversationSchema)
+  validateBody(createConversationSchema),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const conversation = await messagingService.getOrCreateConversation(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.body,
+    );
+    res.status(conversation.created ? 201 : 200).json({ data: { conversation } });
+  }),
 );
 
-// Get messages
 router.get(
-  '/conversations/:conversationId/messages',
-  authRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const result = await messagingService.getMessages(
-      req.user!.id,
-      req.headers.authorization!.slice(7),
-      {
-        conversationId: req.params.conversationId,
-        page: (req.query.page as unknown as number) ?? 1,
-        limit: (req.query.limit as unknown as number) ?? 50,
-      }
-    );
-    res.json({ data: result });
-  }),
-  validateParams(z.object({ conversationId: z.string().uuid() }))
-);
-
-// Send message
-router.post(
-  '/conversations/:conversationId/messages',
-  authRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const result = await messagingService.sendMessage(
-      req.user!.id,
-      req.headers.authorization!.slice(7),
-      {
-        conversationId: req.params.conversationId,
-        ...req.body,
-      }
-    );
-    res.status(201).json({ data: result });
-  }),
-  mutationLimiter,
-  validateParams(z.object({ conversationId: z.string().uuid() })),
-  validateBody(schemas.sendMessageSchema)
-);
-
-// Mark conversation as read
-router.post(
-  '/conversations/:conversationId/read',
-  authRoute(async (req: AuthenticatedRequest, res: Response) => {
-    await messagingService.markConversationAsRead(
+  '/conversations/:conversationId/participant',
+  validateParams(conversationIdParam),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const participant = await messagingService.getConversationParticipants(
+      getSupabaseAdmin(),
       req.user!.id,
       req.params.conversationId,
-      req.headers.authorization!.slice(7)
     );
-    res.json({ data: { success: true } });
+    res.json({ data: { participant } });
   }),
-  validateParams(z.object({ conversationId: z.string().uuid() }))
+);
+
+router.get(
+  '/conversations/:conversationId/messages',
+  validateParams(conversationIdParam),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const cursor = (req.query as { cursor?: string }).cursor;
+    const limit = Number((req.query as { limit?: string }).limit ?? 50);
+    const result = await messagingService.listMessages(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.params.conversationId,
+      { cursor, limit: Number.isFinite(limit) ? limit : 50 },
+    );
+    res.json({ data: result.data, meta: result.meta });
+  }),
+);
+
+router.post(
+  '/conversations/:conversationId/messages',
+  validateParams(conversationIdParam),
+  validateBody(sendMessageSchema),
+  mutationLimiter,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const message = await messagingService.sendMessage(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.params.conversationId,
+      req.body,
+    );
+    res.status(201).json({ data: { message } });
+  }),
+);
+
+router.post(
+  '/conversations/:conversationId/read',
+  validateParams(conversationIdParam),
+  mutationLimiter,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    await messagingService.markConversationRead(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.params.conversationId,
+    );
+    res.status(204).end();
+  }),
 );
 
 export default router;

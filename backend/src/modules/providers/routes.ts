@@ -1,127 +1,291 @@
-import { Router, Request, Response, NextFunction } from 'express';
-import { validateBody, validateParams } from '../../middleware/validation.js';
-import { authenticate, AuthenticatedRequest, customerRoute, providerRoute } from '../../middleware/auth.js';
-import { apiLimiter, mutationLimiter } from '../../middleware/rateLimiter.js';
-import * as providerService from './service.js';
-import * as schemas from './schemas.js';
+import { Router } from 'express';
 import { z } from 'zod';
+import { requireAuth, type AuthenticatedRequest } from '../../middleware/auth.js';
+import { asyncHandler } from '../../middleware/errorHandler.js';
+import { validateBody, validateParams, validateQuery } from '../../middleware/validation.js';
+import { mutationLimiter } from '../../middleware/rateLimiter.js';
+import { getSupabaseAdmin } from '../../shared/supabase.js';
+import * as providersService from './service.js';
+import {
+  becomeProviderSchema,
+  paymentAccountSchema,
+  slotsQuerySchema,
+  unavailableDateSchema,
+  updateProviderProfileSchema,
+  updateWeeklyAvailabilitySchema,
+  verificationDocumentSchema,
+  weeklyAvailabilitySchema,
+} from './schemas.js';
 
 const router = Router();
-router.use(apiLimiter);
 
-// Profile
+const idParamSchema = z.object({ id: z.string().uuid() });
+
+// ---------------------------------------------------------------------------
+// Public
+// ---------------------------------------------------------------------------
+
+router.get(
+  '/:id/public',
+  validateParams(idParamSchema),
+  asyncHandler(async (req, res) => {
+    const provider = await providersService.getPublicProviderProfile(
+      getSupabaseAdmin(),
+      req.params.id,
+    );
+    res.json({ data: { provider } });
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// Authenticated: provider area
+// ---------------------------------------------------------------------------
+
+router.use(requireAuth);
+
+router.post(
+  '/',
+  mutationLimiter,
+  validateBody(becomeProviderSchema),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const profile = await providersService.becomeProvider(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.body,
+    );
+    res.status(201).json({ data: { profile } });
+  }),
+);
+
 router.get(
   '/me',
-  providerRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const profile = await providerService.getProviderProfile(req.user!.id, req.headers.authorization!.slice(7));
-    res.json({ data: profile });
-  })
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const profile = await providersService.getMyProviderProfile(
+      getSupabaseAdmin(),
+      req.user!.id,
+    );
+    res.json({ data: { profile } });
+  }),
 );
 
 router.patch(
   '/me',
-  validateBody(schemas.updateProviderProfileSchema),
-  providerRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const profile = await providerService.updateProviderProfile(req.user!.id, req.headers.authorization!.slice(7), req.body);
-    res.json({ data: profile });
-  })
+  validateBody(updateProviderProfileSchema),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const profile = await providersService.updateMyProviderProfile(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.body,
+    );
+    res.json({ data: { profile } });
+  }),
 );
 
-// Verification Documents
+router.get(
+  '/me/dashboard',
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const dashboard = await providersService.getProviderDashboard(
+      getSupabaseAdmin(),
+      req.user!.id,
+    );
+    res.json({ data: dashboard });
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// Verification
+// ---------------------------------------------------------------------------
+
+router.get(
+  '/me/verification/documents',
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const documents = await providersService.listMyVerificationDocuments(
+      getSupabaseAdmin(),
+      req.user!.id,
+    );
+    res.json({ data: { documents } });
+  }),
+);
+
 router.post(
   '/me/verification/documents',
   mutationLimiter,
-  providerRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const documents = req.body.documents;
-    const result = await providerService.submitVerificationDocuments(req.user!.id, req.headers.authorization!.slice(7), documents);
-    res.status(201).json({ data: result });
-  })
+  validateBody(verificationDocumentSchema),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const document = await providersService.submitVerificationDocument(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.body,
+    );
+    res.status(201).json({ data: { document } });
+  }),
 );
 
-router.get(
-  '/me/verification/documents',
-  providerRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const documents = await providerService.getVerificationDocuments(req.user!.id, req.headers.authorization!.slice(7));
-    res.json({ data: documents });
-  })
-);
-
-// Payment account onboarding
 router.post(
-  '/me/payment-account/onboarding',
-  providerRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const link = await providerService.createPaymentAccountOnboarding(req.user!.id, req.headers.authorization!.slice(7));
-    res.json({ data: link });
-  })
+  '/me/verification/submit',
+  mutationLimiter,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const profile = await providersService.submitVerification(
+      getSupabaseAdmin(),
+      req.user!.id,
+    );
+    res.json({ data: { profile } });
+  }),
 );
 
 router.get(
-  '/provider/me/payment-account',
-  providerRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const account = await providerService.getPaymentAccountStatus(req.user!.id, req.headers.authorization!.slice(7));
-    res.json({ data: account });
-  })
+  '/me/verification/history',
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const history = await providersService.listMyVerificationHistory(
+      getSupabaseAdmin(),
+      req.user!.id,
+    );
+    res.json({ data: { history } });
+  }),
 );
 
-// Availability - Weekly
+// ---------------------------------------------------------------------------
+// Payment account
+// ---------------------------------------------------------------------------
+
+router.get(
+  '/me/payment-account',
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const account = await providersService.getMyPaymentAccount(
+      getSupabaseAdmin(),
+      req.user!.id,
+    );
+    res.json({ data: { account } });
+  }),
+);
+
+router.post(
+  '/me/payment-account',
+  mutationLimiter,
+  validateBody(paymentAccountSchema),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const account = await providersService.submitPayoutAccount(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.body,
+    );
+    res.status(201).json({ data: { account } });
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// Availability
+// ---------------------------------------------------------------------------
+
+router.get(
+  '/me/availability/weekly',
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const slots = await providersService.listWeeklyAvailability(
+      getSupabaseAdmin(),
+      req.user!.id,
+    );
+    res.json({ data: { slots } });
+  }),
+);
+
 router.post(
   '/me/availability/weekly',
   mutationLimiter,
-  providerRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const slot = await providerService.addWeeklyAvailability(req.user!.id, req.headers.authorization!.slice(7), req.body);
-    res.status(201).json({ data: slot });
-  })
+  validateBody(weeklyAvailabilitySchema),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const slot = await providersService.addWeeklyAvailability(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.body,
+    );
+    res.status(201).json({ data: { slot } });
+  }),
+);
+
+router.patch(
+  '/me/availability/weekly/:id',
+  validateParams(idParamSchema),
+  validateBody(updateWeeklyAvailabilitySchema),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const slot = await providersService.updateWeeklyAvailability(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.params.id,
+      req.body,
+    );
+    res.json({ data: { slot } });
+  }),
 );
 
 router.delete(
   '/me/availability/weekly/:id',
-  providerRoute(async (req: AuthenticatedRequest, res: Response) => {
-    await providerService.removeWeeklyAvailability(req.user!.id, req.headers.authorization!.slice(7), req.params.id);
-    res.status(204).send();
-  })
+  validateParams(idParamSchema),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    await providersService.deleteWeeklyAvailability(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.params.id,
+    );
+    res.status(204).end();
+  }),
 );
 
 router.get(
-  '/me/availability/weekly',
-  providerRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const slots = await providerService.getWeeklyAvailability(req.user!.id, req.headers.authorization!.slice(7));
-    res.json({ data: slots });
-  })
+  '/me/availability/unavailable-dates',
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const dates = await providersService.listUnavailableDates(
+      getSupabaseAdmin(),
+      req.user!.id,
+    );
+    res.json({ data: { dates } });
+  }),
 );
 
-// Availability - Unavailable Dates
 router.post(
   '/me/availability/unavailable-dates',
   mutationLimiter,
-  providerRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const dates = await providerService.addUnavailableDates(req.user!.id, req.headers.authorization!.slice(7), req.body);
-    res.status(201).json({ data: dates });
-  })
+  validateBody(unavailableDateSchema),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const date = await providersService.addUnavailableDate(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.body,
+    );
+    res.status(201).json({ data: { date } });
+  }),
 );
 
 router.delete(
   '/me/availability/unavailable-dates/:id',
-  providerRoute(async (req: AuthenticatedRequest, res: Response) => {
-    await providerService.removeUnavailableDates(req.user!.id, req.headers.authorization!.slice(7), req.params.id);
-    res.status(204).send();
-  })
+  validateParams(idParamSchema),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    await providersService.deleteUnavailableDate(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.params.id,
+    );
+    res.status(204).end();
+  }),
 );
 
-router.get(
-  '/me/availability/unavailable-dates',
-  providerRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const dates = await providerService.getUnavailableDates(req.user!.id, req.headers.authorization!.slice(7));
-    res.json({ data: dates });
-  })
-);
+// ---------------------------------------------------------------------------
+// Public slot availability for a service
+// ---------------------------------------------------------------------------
 
-// Dashboard
 router.get(
-  '/me/dashboard',
-  providerRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const dashboard = await providerService.getProviderDashboard(req.user!.id, req.headers.authorization!.slice(7));
-    res.json({ data: dashboard });
-  })
+  '/me/availability/slots/:serviceId',
+  validateParams(z.object({ serviceId: z.string().uuid() })),
+  validateQuery(slotsQuerySchema),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const q = req.query as unknown as { from: string; to: string };
+    const slots = await providersService.getAvailableSlots(
+      getSupabaseAdmin(),
+      req.params.serviceId,
+      q.from,
+      q.to,
+    );
+    res.json({ data: { slots } });
+  }),
 );
 
 export default router;

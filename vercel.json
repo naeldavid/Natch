@@ -1,15 +1,8 @@
 {
-  "version": 2,
-  "builds": [
-    {
-      "src": "ios/Natch/Natch.xcodeproj/project.pbxproj",
-      "use": "@vercel/xcode"
-    }
-  ],
-  "routes": [
-    {
-      "src": "/api/(.*)",
-      "dest": "backend/src/index.ts"
-    }
-  ]
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "comment": "Monorepo root. Only the admin dashboard is a Vercel app — deploy it by setting the Vercel project's Root Directory to 'admin-dashboard' (it carries its own vercel.json). The backend is a long-running Express server with webhooks and MUST run on a Node host (Railway/Render/Fly/etc.), not Vercel serverless. The iOS app ships via TestFlight/App Store. See docs/DEPLOYMENT.md.",
+  "buildCommand": "cd admin-dashboard && npm ci && npm run build",
+  "outputDirectory": "admin-dashboard/dist",
+  "framework": null,
+  "rewrites": [{ "source": "/(.*)", "destination": "/index.html" }]
 }

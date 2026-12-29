@@ -1,306 +1,144 @@
-# Architecture Document
+# Architecture
 
-## Overview
+Natch is a multi-surface product: a native iOS app (customer + provider), a Node.js REST backend, a PostgreSQL/Supabase database, and a web administration dashboard. This document describes the architecture that is **actually implemented** in this repository.
 
-Natch is a three-tier service marketplace platform consisting of:
-1. **iOS Application** - Customer and provider facing native app
-2. **Backend API** - Business logic, authentication, payments, data persistence
-3. **Admin Dashboard** - Administrative interface for platform management
-
-## System Architecture
+## System overview
 
 ```
-┌─────────────────┐     ┌─────────────────┐     ┌─────────────────┐
-│   iOS App       │     │  Admin Dashboard │     │  External APIs  │
-│  (Swift/SwiftUI)│     │   (React/TS)     │     │  (Stripe, etc.) │
-└────────┬────────┘     └────────┬────────┘     └────────┬────────┘
-         │                       │                       │
-         └───────────────────────┼───────────────────────┘
-                                 │
-                    ┌────────────▼────────────┐
-                    │     Backend API         │
-                    │   (Node.js/TypeScript)  │
-                    │     + Supabase          │
-                    └────────────┬────────────┘
-                                 │
-                    ┌────────────▼────────────┐
-                    │    PostgreSQL           │
-                    │   (via Supabase)        │
-                    └─────────────────────────┘
+┌─────────────────┐     ┌──────────────────┐     ┌─────────────────┐
+│   iOS app       │     │  Admin dashboard │     │  Payment provider│
+│  (SwiftUI)      │     │  (React/Vite)    │     │  (PayDunya/mock) │
+└────────┬────────┘     └────────┬─────────┘     └────────▲────────┘
+         │  REST (Bearer JWT)    │  REST (Bearer JWT)     │ webhooks / API
+         ▼                       ▼                        │
+┌──────────────────────────────────────────┐              │
+│         Backend (Express, TypeScript)     │◄─────────────┘
+│  auth · users · providers · services ·    │
+│  bookings · payments · reviews · messaging│
+│  notifications · admin · platform         │
+└──────────────────┬───────────────────────┘
+                   │ service-role / user-scoped clients
+                   ▼
+┌──────────────────────────────────────────┐
+│   PostgreSQL / Supabase                   │
+│   PostgREST · Auth · Storage · Realtime   │
+│   Row-Level Security · financial ledger   │
+└──────────────────────────────────────────┘
 ```
 
-## iOS Application Architecture
+## Backend
 
-### MVVM + Coordinators Pattern
-
-```
-View Layer (SwiftUI)
-    │
-    ▼
-ViewModel Layer (ObservableObject + @MainActor)
-    │
-    ▼
-UseCase/Service Layer (Domain Logic)
-    │
-    ▼
-Repository Layer (Data Access)
-    │
-    ▼
-Data Sources (Supabase, Local SwiftData, Stripe)
-```
-
-### Key Components
-
-- **Views**: Pure SwiftUI, state-driven, no business logic
-- **ViewModels**: @MainActor, handle UI state, coordinate use cases
-- **UseCases**: Single-responsibility business logic, testable
-- **Repositories**: Abstract data access, implement protocols
-- **Models**: SwiftData for local, Codable for API
-- **Coordinators**: Navigation flow management
-
-### Dependency Injection
-
-Using protocol-based DI with a container:
-
-```swift
-protocol ServiceProvider {
-    var authService: AuthServiceProtocol { get }
-    var marketplaceService: MarketplaceServiceProtocol { get }
-    var bookingService: BookingServiceProtocol { get }
-    var paymentService: PaymentServiceProtocol { get }
-    var messagingService: MessagingServiceProtocol { get }
-    var notificationService: NotificationServiceProtocol { get }
-}
-```
-
-## Backend Architecture
-
-### Layered Architecture
+### Structure
 
 ```
-┌─────────────────────────────────────┐
-│          Routes (Express)           │
-├─────────────────────────────────────┤
-│        Controllers / Handlers       │
-├─────────────────────────────────────┤
-│           Services (Business)       │
-├─────────────────────────────────────┤
-│          Repositories (Data)        │
-├─────────────────────────────────────┤
-│        Supabase Client / DB         │
-└─────────────────────────────────────┘
+backend/src/
+├── index.ts              App wiring; webhooks mounted BEFORE JSON parser
+├── config/               Zod-validated environment configuration
+├── middleware/           auth (requireAuth/requireRole), validation (Zod),
+│                         rate limiting, centralized error handler
+├── shared/               errors, logger, supabase clients, payment-provider interface
+├── types/database.ts     Generated Supabase types (from the real schema)
+├── test-utils/           In-memory Supabase emulator for tests
+└── modules/
+    ├── auth/             Supabase Auth integration, Apple Sign-In, sessions
+    ├── users/            Profile, addresses, favorites, account deletion
+    ├── providers/        Onboarding, verification, availability, dashboard
+    ├── services/         Catalog, categories, moderation, search
+    ├── bookings/         Lifecycle, capacity-checked creation, disputes
+    ├── payments/         Intents, webhooks, refunds, payouts, ledger,
+    │                     commission engine, PayDunya + mock adapters
+    ├── reviews/          Reviews, responses, reports
+    ├── messaging/        Conversations, messages
+    ├── notifications/    In-app notifications, push-token registry
+    ├── admin/            Oversight, verification, moderation, financial
+    │                     ops, config, analytics, disputes, audit log
+    └── platform/         Public non-secret configuration
 ```
 
-### Key Principles
+### Design principles
 
-- **Server-side authority**: All financial calculations, authorization, validation
-- **Webhook-driven**: Payment events processed via verified Stripe webhooks
-- **Idempotency**: All payment operations use idempotency keys
-- **Audit logging**: All mutations logged for compliance
-- **Row Level Security**: Supabase RLS policies enforce data isolation
+- **Modular**: each domain is a module with `routes.ts`, `service.ts`, `schemas.ts`.
+- **Server-authoritative**: all sensitive logic (pricing, commissions, permissions, payment status, availability) runs on the server. The client never supplies prices, commission rates, roles, or payment statuses.
+- **Typed end to end**: TypeScript strict mode; Supabase client typed against the generated `Database` type; Zod validation at the edge.
+- **Centralized error handling**: a single error handler maps `AppError` subclasses (and Zod errors) to a consistent `{ error: { code, message, details } }` envelope with correct HTTP status codes.
+- **Consistent response shape**: lists return `{ data, meta: { pagination } }`; single resources return `{ data }`.
 
-### API Design
+### Authentication & authorization
 
-- RESTful with JSON
-- Versioned: `/api/v1/`
-- Standardized error responses
-- Pagination with cursor-based approach
-- OpenAPI/Swagger documentation
+- Supabase Auth is the source of truth for credentials. The public schema **never stores password hashes**.
+- `requireAuth` verifies the bearer token via Supabase and loads the user's `role` (`customer` | `admin`).
+- "Provider" is **not a role** — a customer becomes a provider by creating a `provider_profiles` row. This lets one account hold both customer and provider experiences without role-switching.
+- `requireRole(...)` gates admin-only routes. Resource ownership is validated in every service (a customer can only touch their own bookings/payments; a provider only their own).
+- Row-Level Security is the second enforcement layer (see [DATABASE.md](DATABASE.md)).
 
-## Database Architecture
+### Payment architecture
 
-### Core Entities
-
-See [DATABASE.md](DATABASE.md) for complete schema.
-
-Key relationships:
-- Users → Roles (Customer, Provider, Admin)
-- Providers → Services (1:N)
-- Services → Bookings (1:N)
-- Bookings → Payments (1:1)
-- Payments → Commissions (1:1)
-- Payments → Payouts (1:N)
-- Users → Conversations (N:M)
-- Conversations → Messages (1:N)
-
-### Security
-
-- RLS policies on all tables
-- Service role key only for backend
-- Anon key for client with RLS
-- Encrypted sensitive fields (PII, financial)
-
-## Payment Architecture
-
-### PayDunya Marketplace Model
-
-Using **PayDunya Split Payments** with **automatic commission deduction**:
+The payment system is built around a **provider-agnostic interface** (`shared/payment-provider.ts`). The rest of the application depends only on this interface, never on a concrete provider.
 
 ```
-Customer Payment
-       │
-       ▼
-┌──────────────────┐
-│  PayDunya Invoice │  (Customer → Platform)
-│   with Split     │
-└────────┬─────────┘
-         │
-         ▼
-┌──────────────────┐     ┌──────────────────┐
-│ Platform Account │     │ Provider Sub-Account │
-│  (Commission)    │     │   (Proceeds)     │
-└──────────────────┘     └──────────────────┘
+PaymentProvider (interface)
+├── PayDunyaProvider   (adapters/paydunya-provider.ts) — Senegal-capable;
+│                        capabilities honestly flagged (see PAYMENT_PROVIDERS.md)
+└── MockPaymentProvider (adapters/mock-provider.ts) — dev/test only;
+                           constructor throws if NODE_ENV=production
 ```
 
-### Transaction Flow
+Five distinct financial operations are kept separate and never conflated:
 
-1. Customer creates booking → Backend creates PayDunya invoice with `split` configuration
-2. Customer pays via preferred method (Orange Money, Wave, Card, Bank Transfer)
-3. PayDunya webhook confirms payment → Verifies HMAC signature
-4. PayDunya automatically splits: Platform commission → Platform account, Provider amount → Provider sub-account
-5. Backend records commission and payout records
-6. Provider receives funds in PayDunya sub-account → Initiates withdrawal to bank/mobile money
+1. **Customer payment collection** (provider checkout)
+2. **Internal commission allocation** (ledger)
+3. **Provider proceeds allocation** (ledger)
+4. **Actual provider payout** (provider API or audited manual process)
+5. **Confirmed settlement** (only after provider confirmation)
 
-### Commission Calculation
+A successful customer payment does **not** imply the provider has been paid.
 
-```
-Provider Proceeds = Service Price - Platform Commission
-Platform Commission = Service Price × Global Commission Rate
-```
+**Webhook security model:** webhook events are treated as *notifications only*. The service layer re-confirms every terminal status with the provider API (`getPaymentStatus`) before touching payments, bookings, or the ledger. A forged or replayed webhook can never move money or state.
 
-All calculations in XOF (smallest unit: 1 FCFA), using integer arithmetic.
+**Reliability:** idempotency keys on payments, ledger entries, and refunds; conditional (compare-and-set) status updates; an append-only ledger; a periodic sweep that expires unpaid bookings.
 
-### Payment Provider Abstraction
+### Commission engine
 
-The backend implements a provider-agnostic `PaymentProvider` protocol supporting:
-- PayDunya (primary - marketplace split payments)
-- Wave (direct integration - high adoption)
-- Orange Money (via PayDunya)
-- CinetPay (fallback)
+`modules/payments/commission.ts` implements the single global commission:
 
-All financial calculations happen server-side. Client never handles sensitive payment data.
+- Expressed in **basis points** (integer). Unset by default → `CommissionNotConfiguredError` → payments refused.
+- `computeSplit(amount, bps)` uses **integer arithmetic**: `commission = round(amount × bps / 10 000)`, `provider = amount − commission` (guaranteeing `amount = commission + provider`).
+- Every payment stores `commission_bps_snapshot`; historical transactions are never affected by rate changes.
 
-### Implemented Endpoints
+### Financial ledger
 
-- `POST /api/v1/payments/intent` - Create PayDunya invoice for booking
-- `POST /payments/confirm` - Confirm payment via webhook or client
-- `POST /payments/refund` - Process refund request
-- `GET /payments/:id` - Get payment details
-- `GET /provider/me/payouts` - List provider payouts
-- `GET /provider/me/earnings` - Get provider earnings summary
-- `POST /webhooks/paydunya` - Handle PayDunya webhook events
+`financial_ledger` is an append-only table (a DB trigger blocks UPDATE/DELETE). Every movement is recorded with an idempotency key so the financial state of any transaction is reconstructable:
 
-## Authentication & Authorization
+- Capture: `customer −gross`, `platform +commission`, `provider +provider_share` (sums to zero)
+- Refund: `customer +refund`, `platform −commission_share`, `provider −provider_share` (sums to zero)
+- Payout settlement: `provider −amount` (only on provider-confirmed settlement)
 
-### User Roles
+## Database
 
-| Role | Description | Permissions |
-|------|-------------|-------------|
-| Customer | Service consumer | Browse, book, pay, review |
-| Provider | Service seller | Manage services, calendar, earnings |
-| Admin | Platform operator | Full system access (RBAC) |
+PostgreSQL / Supabase. See [DATABASE.md](DATABASE.md) for the full schema. Key points:
 
-### Auth Flow
+- UUID primary keys, foreign keys, unique constraints, indexes, timestamps.
+- Row-Level Security on every table; transactional tables are **read-only for authenticated users** (all writes go through the backend service role after authorization checks).
+- Atomic booking creation via `create_booking_with_capacity_check` (advisory lock + capacity/overlap/working-hours validation + server-side pricing).
 
-1. Email/password or Sign in with Apple
-2. Supabase Auth issues JWT
-3. JWT contains role claim
-4. Backend validates JWT on each request
-5. RLS policies enforce row-level access
+## Admin dashboard
 
-### Provider Verification States
+React + TypeScript (Vite). Server-backed data via TanStack Query; React Router for navigation; Recharts for analytics.
 
-- `unverified` - Initial state
-- `pending_verification` - Documents submitted
-- `verified` - Approved by admin
-- `suspended` - Disabled by admin
+- **Authentication**: logs in through the backend (`/auth/login`), rejects non-admin accounts, stores the access token, and reacts to global 401s.
+- **Pages**: Dashboard, Users, Providers (verification), Services (moderation), Bookings, Financial (transactions/payouts/refunds), Disputes, Analytics, Settings (commission config), Audit logs.
+- **State handling**: every data screen has loading / error / empty states.
+- **Financial confirmations** (payout settled, refund executed) are represented as human-verified actions and are audit-logged server-side.
 
-## Real-time Features
+## iOS app
 
-Using Supabase Realtime:
-- Booking status updates
-- New messages
-- Provider availability changes
-- Admin notifications
+SwiftUI, MVVM + Coordinator, Swift Concurrency, dependency injection via a `ServiceContainer`. The app talks to the backend REST API (Bearer JWT) and uses Supabase only for Realtime (messages/notifications) and token infrastructure.
 
-## File Storage
+**Status:** the build system is repaired (XcodeGen spec generates real targets; Stripe dependency removed), but the application source requires a data-layer rewrite to compile and run against this backend. See the [README status](../README.md#ios-application-status) and [ROADMAP](ROADMAP.md) for the precise remaining work. The backend contract it must target is specified in [API.md](API.md).
 
-Supabase Storage buckets:
-- `provider-avatars` - Profile images
-- `service-images` - Service portfolio
-- `verification-documents` - KYC documents
-- `chat-attachments` - Message images
+## Cross-cutting concerns
 
-## Caching Strategy
-
-- **iOS**: SwiftData for offline-first, URLCache for images
-- **Backend**: Redis (via Supabase) for session, rate limiting
-- **Admin**: React Query with stale-while-revalidate
-
-## Error Handling
-
-### Standardized Error Response
-
-```json
-{
-  "error": {
-    "code": "ERROR_CODE",
-    "message": "Human readable message",
-    "details": {}
-  }
-}
-```
-
-### Error Categories
-
-- `VALIDATION_ERROR` - Input validation failed
-- `AUTHENTICATION_ERROR` - Auth required/invalid
-- `AUTHORIZATION_ERROR` - Insufficient permissions
-- `NOT_FOUND` - Resource not found
-- `CONFLICT` - Resource conflict (double booking)
-- `PAYMENT_ERROR` - Stripe payment failed
-- `INTERNAL_ERROR` - Unexpected server error
-
-## Monitoring & Observability
-
-- **Logging**: Structured JSON logs (Pino)
-- **Metrics**: Prometheus-compatible (custom)
-- **Tracing**: OpenTelemetry (planned)
-- **Alerting**: On critical errors, payment failures
-
-## Deployment Architecture
-
-### Environments
-
-| Environment | Purpose | URL |
-|-------------|---------|-----|
-| Development | Local dev | localhost |
-| Staging | Pre-production | staging.natch.sn |
-| Production | Live | natch.sn |
-
-### Infrastructure
-
-- **Backend**: Railway/Render/Fly.io (Node.js)
-- **Database**: Supabase Cloud (PostgreSQL)
-- **Storage**: Supabase Storage
-- **CDN**: Supabase CDN / Cloudflare
-- **iOS**: TestFlight → App Store
-- **Admin**: Vercel/Netlify
-
-## Security Considerations
-
-- All secrets in environment variables
-- Stripe webhook signature verification
-- Rate limiting on auth endpoints
-- CORS configured per environment
-- Content Security Policy headers
-- Regular dependency audits
-- Penetration testing before launch
-
-## Scalability Considerations
-
-- Horizontal scaling of backend workers
-- Database connection pooling (PgBouncer via Supabase)
-- Read replicas for analytics queries
-- Background job queue for async operations
-- CDN for static assets
+- **Audit logging**: every privileged admin mutation writes an immutable `admin_audit_logs` row (actor, before/after values, IP, user agent).
+- **Rate limiting**: per-class in-memory limiters (auth, search, mutation, webhook, global API).
+- **Configuration**: business parameters live in the `platform_config` table (not the environment); secrets live in the environment and are never exposed to clients.
+- **Observability**: structured Pino logging with request IDs.

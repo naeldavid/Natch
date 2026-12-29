@@ -1,369 +1,316 @@
-import { getSupabaseAdmin, createSupabaseClient } from '../../shared/supabase.js';
-import { logger } from '../../shared/logger.js';
-import { NotFoundError, ValidationError, AuthorizationError } from '../../shared/errors.js';
+/**
+ * Messaging module — customer ↔ provider conversations.
+ *
+ * Access control: only the two participants of a conversation can read or
+ * write it. Conversations are created between a customer and the provider
+ * of a booking (or any two users, with canonical participant ordering so a
+ * pair has exactly one conversation).
+ */
 
-export interface MessageItem {
-  id: string;
-  conversationId: string;
-  senderId: string;
-  content: string;
-  messageType: string;
-  attachmentUrl?: string | null;
-  isRead: boolean;
-  createdAt: string;
-  sender?: {
-    id: string;
-    firstName?: string;
-    lastName?: string;
-    avatarUrl?: string | null;
-  };
+import type { SupabaseClient } from '@supabase/supabase-js';
+import type { Database } from '../../types/database.js';
+import {
+  AuthorizationError,
+  NotFoundError,
+  ValidationError,
+} from '../../shared/errors.js';
+import { createNotification } from '../notifications/service.js';
+
+type AdminClient = SupabaseClient<Database>;
+
+function canonicalPair(a: string, b: string): [string, string] {
+  return a < b ? [a, b] : [b, a];
 }
 
-export interface ConversationItem {
-  id: string;
-  participant1Id: string;
-  participant2Id: string;
-  providerId?: string | null;
-  customerId?: string | null;
-  lastMessageAt?: string | null;
-  createdAt: string;
-  updatedAt: string;
-  participants?: Array<{
-    id: string;
-    firstName?: string;
-    lastName?: string;
-    avatarUrl?: string | null;
-    role: string;
-  }>;
-  lastMessage?: {
-    content: string;
-    createdAt: string;
-    senderId: string;
-  } | null;
-  unreadCount: number;
-}
-
-export async function sendMessage(
-  senderId: string,
-  accessToken: string,
-  input: {
-    conversationId: string;
-    content: string;
-    messageType?: string;
-    attachmentUrl?: string;
-  }
-): Promise<MessageItem> {
-  const supabase = createSupabaseClient(accessToken);
-
-  // Verify conversation exists and sender is a participant
-  const { data: conversation, error: convError } = await supabase
-    .from('conversations')
-    .select('*')
-    .eq('id', input.conversationId)
-    .single();
-
-  if (convError || !conversation) {
-    throw new NotFoundError('Conversation');
-  }
-
-  if (
-    conversation.participant1_id !== senderId &&
-    conversation.participant2_id !== senderId
-  ) {
-    throw new AuthorizationError('You are not a participant in this conversation');
-  }
-
-  // Send message
-  const { data: message, error } = await supabase
-    .from('messages')
-    .insert({
-      conversation_id: input.conversationId,
-      sender_id: senderId,
-      content: input.content,
-      message_type: input.messageType ?? 'text',
-      attachment_url: input.attachmentUrl,
-      is_read: false,
-    })
-    .select()
-    .single();
-
-  if (error || !message) {
-    logger.error({ err: error }, 'Failed to send message');
-    throw new ValidationError('Failed to send message');
-  }
-
-  // Update conversation timestamp
-  await supabase
-    .from('conversations')
-    .update({ updated_at: new Date().toISOString() })
-    .eq('id', input.conversationId);
-
-  return {
-    id: message.id,
-    conversationId: message.conversation_id,
-    senderId: message.sender_id,
-    content: message.content,
-    messageType: message.message_type,
-    attachmentUrl: message.attachment_url,
-    isRead: message.is_read,
-    createdAt: message.created_at,
-  };
-}
-
-export async function getMessages(
+export async function listConversations(
+  supabase: AdminClient,
   userId: string,
-  accessToken: string,
-  input: {
-    conversationId: string;
-    page: number;
-    limit: number;
-  }
-): Promise<{ messages: MessageItem[]; total: number; page: number; limit: number }> {
-  const supabase = createSupabaseClient(accessToken);
-
-  // Verify conversation exists and user is a participant
-  const { data: conversation, error: convError } = await supabase
+) {
+  const { data, error } = await supabase
     .from('conversations')
-    .select('*')
-    .eq('id', input.conversationId)
-    .single();
-
-  if (convError || !conversation) {
-    throw new NotFoundError('Conversation');
-  }
-
-  if (
-    conversation.participant1_id !== userId &&
-    conversation.participant2_id !== userId
-  ) {
-    throw new AuthorizationError('You are not a participant in this conversation');
-  }
-
-  // Mark messages as read
-  await supabase
-    .from('messages')
-    .update({ is_read: true })
-    .eq('conversation_id', input.conversationId)
-    .neq('sender_id', userId)
-    .eq('is_read', false);
-
-  const from = (input.page - 1) * input.limit;
-  const to = from + input.limit - 1;
-
-  const { data: messages, error, count } = await supabase
-    .from('messages')
-    .select(`
-      *,
-      sender:users!messages_sender_id_fkey (
-        id,
-        user_profiles(first_name, last_name, avatar_url)
-      )
-    `, { count: 'exact' })
-    .eq('conversation_id', input.conversationId)
-    .order('created_at', { ascending: false })
-    .range(from, to);
+    .select(
+      `id, booking_id, last_message_at, created_at,
+       participant_low, participant_high,
+       messages:messages ( content, message_type, created_at, sender_id ),
+       reads:conversation_reads ( user_id, last_read_at )`,
+    )
+    .or(`participant_low.eq.${userId},participant_high.eq.${userId}`)
+    .order('last_message_at', { ascending: false, nullsFirst: false });
 
   if (error) {
-    logger.error({ err: error }, 'Failed to get messages');
-    throw new ValidationError('Failed to get messages');
+    throw new ValidationError('Failed to list conversations');
   }
 
-  return {
-    messages: (messages || [])
-      .reverse()
-      .map(m => ({
-        id: m.id,
-        conversationId: m.conversation_id,
-        senderId: m.sender_id,
-        content: m.content,
-        messageType: m.message_type,
-        attachmentUrl: m.attachment_url,
-        isRead: m.is_read,
-        createdAt: m.created_at,
-        sender: m.sender ? {
-          id: m.sender.id,
-          firstName: m.sender.user_profiles?.[0]?.first_name,
-          lastName: m.sender.user_profiles?.[0]?.last_name,
-          avatarUrl: m.sender.user_profiles?.[0]?.avatar_url,
-        } : undefined,
-      })),
-    total: count ?? 0,
-    page: input.page,
-    limit: input.limit,
-  };
-}
+  return (data ?? []).map((c) => {
+    const messages = Array.isArray(c.messages) ? c.messages : [];
+    const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
+    const reads = Array.isArray(c.reads) ? c.reads : [];
+    const myRead = reads.find((r) => r.user_id === userId);
+    const lastReadAt = myRead?.last_read_at;
 
-export async function getConversations(
-  userId: string,
-  accessToken: string
-): Promise<ConversationItem[]> {
-  const supabase = createSupabaseClient(accessToken);
+    const unreadCount = messages.filter(
+      (m) =>
+        m.sender_id !== userId &&
+        (!lastReadAt || new Date(m.created_at) > new Date(lastReadAt)),
+    ).length;
 
-  const { data: conversations, error } = await supabase
-    .from('conversations')
-    .select(`
-      *,
-      participant1:users!conversations_participant1_id_fkey (
-        id,
-        user_profiles(first_name, last_name, avatar_url),
-        role
-      ),
-      participant2:users!conversations_participant2_id_fkey (
-        id,
-        user_profiles(first_name, last_name, avatar_url),
-        role
-      ),
-      messages:messages (
-        content,
-        created_at,
-        sender_id
-      )
-    `)
-    .or(`participant1_id.eq.${userId},participant2_id.eq.${userId}`)
-    .order('updated_at', { ascending: false });
-
-  if (error) {
-    logger.error({ err: error }, 'Failed to get conversations');
-    throw new ValidationError('Failed to get conversations');
-  }
-
-  return (conversations || []).map(c => {
-    const messages = c.messages || [];
-    const lastMessage = messages.length > 0
-      ? { content: messages[0].content, createdAt: messages[0].created_at, senderId: messages[0].sender_id }
-      : null;
-
-    const participants = [
-      c.participant1 ? {
-        id: c.participant1.id,
-        firstName: c.participant1.user_profiles?.[0]?.first_name,
-        lastName: c.participant1.user_profiles?.[0]?.last_name,
-        avatarUrl: c.participant1.user_profiles?.[0]?.avatar_url,
-        role: c.participant1.role,
-      } : null,
-      c.participant2 ? {
-        id: c.participant2.id,
-        firstName: c.participant2.user_profiles?.[0]?.first_name,
-        lastName: c.participant2.user_profiles?.[0]?.last_name,
-        avatarUrl: c.participant2.user_profiles?.[0]?.avatar_url,
-        role: c.participant2.role,
-      } : null,
-    ].filter(Boolean);
-
-    // Count unread messages
-    const unreadCount = messages.filter((m: { sender_id: string; is_read: boolean }) => m.sender_id !== userId && !m.is_read).length;
+    const otherId =
+      c.participant_low === userId ? c.participant_high : c.participant_low;
 
     return {
       id: c.id,
-      participant1Id: c.participant1_id,
-      participant2Id: c.participant2_id,
-      providerId: c.provider_id,
-      customerId: c.customer_id,
+      bookingId: c.booking_id,
+      otherParticipantId: otherId,
       lastMessageAt: c.last_message_at,
-      createdAt: c.created_at,
-      updatedAt: c.updated_at,
-      participants: participants as any,
-      lastMessage,
+      lastMessage: lastMessage
+        ? {
+            content: lastMessage.content,
+            messageType: lastMessage.message_type,
+            createdAt: lastMessage.created_at,
+            senderId: lastMessage.sender_id,
+          }
+        : null,
       unreadCount,
+      createdAt: c.created_at,
     };
   });
 }
 
-export async function createConversation(
+export async function getOrCreateConversation(
+  supabase: AdminClient,
   userId: string,
-  accessToken: string,
-  input: {
-    participantId: string;
-    initialMessage: string;
+  params: { otherUserId: string; bookingId?: string },
+) {
+  if (params.otherUserId === userId) {
+    throw new ValidationError('Conversation invalide');
   }
-): Promise<{ conversationId: string; messageId: string }> {
-  const supabase = createSupabaseClient(accessToken);
 
-  // Check if conversation already exists
+  // Verify the other user exists.
+  const { data: otherUser } = await supabase
+    .from('users')
+    .select('id')
+    .eq('id', params.otherUserId)
+    .maybeSingle();
+
+  if (!otherUser) {
+    throw new NotFoundError('User', params.otherUserId);
+  }
+
+  const [low, high] = canonicalPair(userId, params.otherUserId);
+
   const { data: existing } = await supabase
     .from('conversations')
-    .select('id')
-    .or(`and(participant1_id.eq.${userId},participant2_id.eq.${input.participantId}),and(participant1_id.eq.${input.participantId},participant2_id.eq.${userId})`)
-    .single();
+    .select('id, booking_id')
+    .eq('participant_low', low)
+    .eq('participant_high', high)
+    .maybeSingle();
 
   if (existing) {
-    return { conversationId: existing.id, messageId: '' };
+    if (params.bookingId && !existing.booking_id) {
+      await supabase
+        .from('conversations')
+        .update({ booking_id: params.bookingId })
+        .eq('id', existing.id);
+    }
+    return { id: existing.id, created: false };
   }
 
-  // Determine roles
-  const { data: me } = await supabase
-    .from('users')
-    .select('role')
-    .eq('id', userId)
-    .single();
-
-  const { data: other } = await supabase
-    .from('users')
-    .select('role')
-    .eq('id', input.participantId)
-    .single();
-
-  if (!me || !other) {
-    throw new NotFoundError('User');
-  }
-
-  const participant1Id = me.role === 'customer' ? userId : input.participantId;
-  const participant2Id = me.role === 'customer' ? input.participantId : userId;
-  const customerId = me.role === 'customer' ? userId : input.participantId;
-  const providerId = me.role === 'provider' ? userId : input.participantId;
-
-  // Create conversation
-  const { data: conversation, error: convError } = await supabase
+  const { data: conversation, error } = await supabase
     .from('conversations')
     .insert({
-      participant1_id: participant1Id,
-      participant2_id: participant2Id,
-      customer_id: customerId,
-      provider_id: providerId,
+      participant_low: low,
+      participant_high: high,
+      booking_id: params.bookingId ?? null,
     })
-    .select()
+    .select('id')
     .single();
 
-  if (convError || !conversation) {
-    logger.error({ err: convError }, 'Failed to create conversation');
-    throw new ValidationError('Failed to create conversation');
+  if (error || !conversation) {
+    // Race: another request created it concurrently.
+    const { data: retry } = await supabase
+      .from('conversations')
+      .select('id')
+      .eq('participant_low', low)
+      .eq('participant_high', high)
+      .maybeSingle();
+    if (retry) {
+      return { id: retry.id, created: false };
+    }
+    throw new ValidationError('Échec de la création de la conversation');
   }
 
-  // Send initial message
-  const { data: message, error: msgError } = await supabase
+  return { id: conversation.id, created: true };
+}
+
+async function assertParticipant(
+  supabase: AdminClient,
+  conversationId: string,
+  userId: string,
+): Promise<{ participant_low: string; participant_high: string; booking_id: string | null }> {
+  const { data } = await supabase
+    .from('conversations')
+    .select('participant_low, participant_high, booking_id')
+    .eq('id', conversationId)
+    .maybeSingle();
+
+  if (!data) {
+    throw new NotFoundError('Conversation', conversationId);
+  }
+  if (data.participant_low !== userId && data.participant_high !== userId) {
+    throw new AuthorizationError('Accès refusé à cette conversation');
+  }
+  return data;
+}
+
+export async function listMessages(
+  supabase: AdminClient,
+  userId: string,
+  conversationId: string,
+  params: { cursor?: string; limit?: number } = {},
+) {
+  await assertParticipant(supabase, conversationId, userId);
+
+  const limit = Math.min(params.limit ?? 50, 100);
+  let query = supabase
     .from('messages')
-    .insert({
-      conversation_id: conversation.id,
-      sender_id: userId,
-      content: input.initialMessage,
-      message_type: 'text',
-      is_read: false,
-    })
-    .select()
-    .single();
+    .select('id, sender_id, content, message_type, attachment_url, is_read, read_at, created_at')
+    .eq('conversation_id', conversationId)
+    .is('deleted_at', null)
+    .order('created_at', { ascending: false })
+    .limit(limit + 1);
 
-  if (msgError || !message) {
-    logger.error({ err: msgError }, 'Failed to send initial message');
-    throw new ValidationError('Failed to send initial message');
+  if (params.cursor) {
+    query = query.lt('created_at', params.cursor);
   }
+
+  const { data, error } = await query;
+  if (error) {
+    throw new ValidationError('Failed to list messages');
+  }
+
+  const rows = data ?? [];
+  const hasMore = rows.length > limit;
+  const items = hasMore ? rows.slice(0, limit) : rows;
 
   return {
-    conversationId: conversation.id,
-    messageId: message.id,
+    data: items.reverse(),
+    meta: {
+      pagination: {
+        cursor: hasMore ? (items[items.length - 1]?.created_at as string) ?? null : null,
+        hasMore,
+        limit,
+      },
+    },
   };
 }
 
-export async function markConversationAsRead(
+export async function sendMessage(
+  supabase: AdminClient,
   userId: string,
   conversationId: string,
-  accessToken: string
-): Promise<void> {
-  const supabase = createSupabaseClient(accessToken);
+  params: {
+    content?: string;
+    messageType?: 'text' | 'image' | 'file';
+    attachmentUrl?: string;
+  },
+) {
+  const conversation = await assertParticipant(supabase, conversationId, userId);
 
+  if (!params.content && !params.attachmentUrl) {
+    throw new ValidationError('Message vide');
+  }
+  if (params.content && params.content.length > 4000) {
+    throw new ValidationError('Message trop long');
+  }
+
+  const { data: message, error } = await supabase
+    .from('messages')
+    .insert({
+      conversation_id: conversationId,
+      sender_id: userId,
+      content: params.content ?? null,
+      message_type: params.messageType ?? 'text',
+      attachment_url: params.attachmentUrl ?? null,
+    })
+    .select('id, sender_id, content, message_type, attachment_url, is_read, created_at')
+    .single();
+
+  if (error || !message) {
+    throw new ValidationError('Échec de l\'envoi du message');
+  }
+
+  // Notify the other participant.
+  const otherId =
+    conversation.participant_low === userId
+      ? conversation.participant_high
+      : conversation.participant_low;
+
+  await createNotification(supabase, {
+    userId: otherId,
+    type: 'new_message',
+    titleFr: 'Nouveau message',
+    bodyFr: params.content ? params.content.slice(0, 100) : 'Pièce jointe',
+    data: { conversation_id: conversationId, message_id: message.id },
+  });
+
+  return message;
+}
+
+export async function markConversationRead(
+  supabase: AdminClient,
+  userId: string,
+  conversationId: string,
+) {
+  await assertParticipant(supabase, conversationId, userId);
+
+  await supabase.from('conversation_reads').upsert(
+    {
+      conversation_id: conversationId,
+      user_id: userId,
+      last_read_at: new Date().toISOString(),
+    },
+    { onConflict: 'conversation_id,user_id' },
+  );
+
+  // Mark individual messages read (for sender read receipts).
   await supabase
     .from('messages')
-    .update({ is_read: true })
+    .update({ is_read: true, read_at: new Date().toISOString() })
     .eq('conversation_id', conversationId)
     .neq('sender_id', userId)
     .eq('is_read', false);
+}
+
+export async function getConversationParticipants(
+  supabase: AdminClient,
+  userId: string,
+  conversationId: string,
+) {
+  const conversation = await assertParticipant(supabase, conversationId, userId);
+
+  const otherId =
+    conversation.participant_low === userId
+      ? conversation.participant_high
+      : conversation.participant_low;
+
+  const { data } = await supabase
+    .from('users')
+    .select('id, user_profiles ( first_name, last_name, avatar_url )')
+    .eq('id', otherId)
+    .maybeSingle();
+
+  if (!data) {
+    return null;
+  }
+
+  const profile = Array.isArray(data.user_profiles)
+    ? data.user_profiles[0]
+    : data.user_profiles;
+
+  return {
+    id: data.id,
+    firstName: profile?.first_name ?? null,
+    lastName: profile?.last_name ?? null,
+    avatarUrl: profile?.avatar_url ?? null,
+  };
 }

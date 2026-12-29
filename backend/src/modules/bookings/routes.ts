@@ -1,101 +1,158 @@
-import { Router, Request, Response, NextFunction } from 'express';
-import { validateBody, validateParams, validateQuery } from '../../middleware/validation.js';
-import {
-  authenticate,
-  AuthenticatedRequest,
-  authRoute,
-  customerRoute,
-  providerRoute,
-} from '../../middleware/auth.js';
-import { apiLimiter, mutationLimiter } from '../../middleware/rateLimiter.js';
-import * as bookingService from './service.js';
-import * as schemas from './schemas.js';
+import { Router } from 'express';
 import { z } from 'zod';
+import { requireAuth, type AuthenticatedRequest } from '../../middleware/auth.js';
+import { asyncHandler } from '../../middleware/errorHandler.js';
+import { validateBody, validateParams, validateQuery } from '../../middleware/validation.js';
+import { mutationLimiter } from '../../middleware/rateLimiter.js';
+import { getSupabaseAdmin } from '../../shared/supabase.js';
+import * as bookingsService from './service.js';
+import {
+  bookingListQuerySchema,
+  cancelBookingSchema,
+  createBookingSchema,
+  disputeSchema,
+  rejectBookingSchema,
+} from './schemas.js';
 
 const router = Router();
-router.use(apiLimiter);
 
-// Create booking (Customer)
+const idParamSchema = z.object({ id: z.string().uuid() });
+
+router.use(requireAuth);
+
 router.post(
-  '/bookings',
-  customerRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const result = await bookingService.createBooking(req.user!.id, req.headers.authorization!.slice(7), req.body);
-    res.status(201).json({ data: result });
-  })
-);
+  '/',
+  mutationLimiter,
+  validateBody(createBookingSchema),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const idempotencyKey =
+      (req.headers['idempotency-key'] as string | undefined) ??
+      `${req.user!.id}:${req.body.serviceId}:${req.body.scheduledStart}`;
 
-// List bookings (Customer or Provider)
-router.get(
-  '/bookings',
-  authRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const role = req.query.role as 'customer' | 'provider' || 'customer';
-    const results = await bookingService.listBookings(req.user!.id, req.headers.authorization!.slice(7), {
-      status: req.query.status as string,
-      role,
-      cursor: req.query.cursor as string,
-      limit: parseInt(req.query.limit as string) || 20,
+    const booking = await bookingsService.createBooking(getSupabaseAdmin(), req.user!.id, {
+      ...req.body,
+      idempotencyKey,
     });
-    res.json(results);
-  })
+    res.status(201).json({ data: { booking } });
+  }),
 );
 
-// Get booking detail
 router.get(
-  '/bookings/:id',
-  authRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const booking = await bookingService.getBookingDetail(req.params.id, req.headers.authorization!.slice(7));
-    res.json({ data: booking });
-  })
+  '/',
+  validateQuery(bookingListQuerySchema),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const q = req.query as unknown as z.infer<typeof bookingListQuerySchema>;
+    const result = await bookingsService.listBookings(getSupabaseAdmin(), req.user!.id, {
+      role: q.role,
+      status: q.status as bookingsService.BookingStatus | undefined,
+      cursor: q.cursor,
+      limit: q.limit,
+    });
+    res.json({ data: result.data, meta: result.meta });
+  }),
 );
 
-// Customer actions
-router.patch(
-  '/bookings/:id/cancel',
-  validateParams(z.object({ id: z.string().uuid() })),
-  validateBody(schemas.cancelBookingSchema),
-  customerRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const booking = await bookingService.cancelBooking(req.params.id, req.user!.id, req.headers.authorization!.slice(7), req.body.reason);
-    res.json({ data: booking });
-  })
-);
-
-router.patch(
-  '/bookings/:id/reschedule',
-  validateParams(z.object({ id: z.string().uuid() })),
-  validateBody(schemas.rescheduleBookingSchema),
-  customerRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const booking = await bookingService.rescheduleBooking(req.params.id, req.user!.id, req.headers.authorization!.slice(7), req.body.newStartAt, req.body.reason);
-    res.json({ data: booking });
-  })
-);
-
-// Provider actions
-router.patch(
-  '/bookings/:id/confirm',
-  validateParams(z.object({ id: z.string().uuid() })),
-  validateBody(schemas.confirmBookingSchema),
-  providerRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const booking = await bookingService.confirmBooking(req.params.id, req.user!.id, req.headers.authorization!.slice(7), req.body.providerNotes);
-    res.json({ data: booking });
-  })
+router.get(
+  '/:id',
+  validateParams(idParamSchema),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const booking = await bookingsService.getBookingDetail(
+      getSupabaseAdmin(),
+      req.params.id,
+      { userId: req.user!.id, roleIsProvider: true },
+    );
+    res.json({ data: { booking } });
+  }),
 );
 
 router.patch(
-  '/bookings/:id/start',
-  validateParams(z.object({ id: z.string().uuid() })),
-  providerRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const booking = await bookingService.startBooking(req.params.id, req.user!.id, req.headers.authorization!.slice(7));
-    res.json({ data: booking });
-  })
+  '/:id/accept',
+  validateParams(idParamSchema),
+  mutationLimiter,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const booking = await bookingsService.acceptBooking(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.params.id,
+    );
+    res.json({ data: { booking } });
+  }),
 );
 
 router.patch(
-  '/bookings/:id/complete',
-  validateParams(z.object({ id: z.string().uuid() })),
-  providerRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const booking = await bookingService.completeBooking(req.params.id, req.user!.id, req.headers.authorization!.slice(7));
-    res.json({ data: booking });
-  })
+  '/:id/reject',
+  validateParams(idParamSchema),
+  validateBody(rejectBookingSchema),
+  mutationLimiter,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const booking = await bookingsService.rejectBooking(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.params.id,
+      req.body.reason,
+    );
+    res.json({ data: { booking } });
+  }),
+);
+
+router.patch(
+  '/:id/cancel',
+  validateParams(idParamSchema),
+  validateBody(cancelBookingSchema),
+  mutationLimiter,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const booking = await bookingsService.cancelBooking(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.params.id,
+      { reason: req.body.reason },
+    );
+    res.json({ data: { booking } });
+  }),
+);
+
+router.patch(
+  '/:id/start',
+  validateParams(idParamSchema),
+  mutationLimiter,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const booking = await bookingsService.startBooking(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.params.id,
+    );
+    res.json({ data: { booking } });
+  }),
+);
+
+router.patch(
+  '/:id/complete',
+  validateParams(idParamSchema),
+  mutationLimiter,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const booking = await bookingsService.completeBooking(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.params.id,
+    );
+    res.json({ data: { booking } });
+  }),
+);
+
+router.post(
+  '/:id/dispute',
+  validateParams(idParamSchema),
+  validateBody(disputeSchema),
+  mutationLimiter,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const result = await bookingsService.openDispute(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.params.id,
+      req.body,
+    );
+    res.status(201).json({ data: result });
+  }),
 );
 
 export default router;

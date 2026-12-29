@@ -1,93 +1,44 @@
 # Backend Build Status
 
-## Status: BUILDING SUCCESSFULLY
+## Status: ✅ Complete & tested
 
-All modules compile and build successfully.
+The backend is implemented, type-checks under strict mode, passes lint, and its test suite is green.
 
-## Implemented Modules
+## Verification (latest run)
 
-### Core Infrastructure
-- **Config**: Environment-based configuration with PayDunya, Supabase settings
-- **Logger**: Structured logging with Pino
-- **Errors**: Custom error classes (ValidationError, AuthenticationError, AuthorizationError, etc.)
-- **Supabase Client**: Admin and anon clients with type safety
-- **Payment Provider**: Provider-agnostic abstraction with PayDunya implementation
-- **Error Handler**: Centralized error handling with standardized responses
-- **Rate Limiter**: Multiple rate limiters (auth, search, mutation, webhook, API)
-- **Validation**: Zod schema validation middleware
-- **Auth Middleware**: Authentication and authorization (customer, provider, admin)
-- **Audit Log**: Audit trail for all mutations
+| Check | Command | Result |
+|-------|---------|--------|
+| Typecheck | `npm run typecheck` (`tsc --noEmit`) | ✅ clean |
+| Lint | `npm run lint` (eslint, flat config) | ✅ clean |
+| Build | `npm run build` (`tsc -p tsconfig.build.json`) | ✅ `dist/` emitted (tests + test-utils excluded) |
+| Tests | `npm test` (`vitest run`) | ✅ **70 passed** (5 files) |
 
-### Auth Module
-- Register (email/password, role selection)
-- Login (email/password)
-- Apple Sign In
-- Refresh token
-- Logout
-- Password reset (request & confirm)
-- Email verification
-- Phone verification
-- Get current user
-- Update profile
-- Delete account
+### Test coverage
 
-### Users Module
-- Get profile
-- Update profile
-- Delete account
-- CRUD addresses
+- `modules/payments/commission.test.ts` — 15 tests: integer XOF split arithmetic, invariants across many amounts/rates, refund proration, commission-unset gating.
+- `modules/payments/service.test.ts` — 14 tests: payment state machine (succeeded/failed), balanced triple-entry ledger capture, idempotency, status history, notifications, refund authorization + automated vs manual paths.
+- `modules/payments/adapters/mock-provider.test.ts` — 12 tests: mock lifecycle, production guard.
+- `modules/bookings/service.test.ts` — 13 tests: accept/reject/cancel/start/complete transitions, ownership, counter increments.
+- `api.integration.test.ts` — 16 tests: route wiring (no doubled segments), validation-before-persistence, auth gates, error envelope.
 
-### Providers Module
-- Get provider profile
-- Update provider profile
-- Submit verification documents
-- Get verification documents
-- Stripe/PayDunya onboarding link
-- Get payment account status
-- Weekly availability CRUD
-- Unavailable dates CRUD
-- Provider dashboard
+Tests use an in-memory Supabase emulator (`src/test-utils/mock-supabase.ts`) so real service logic and state transitions are exercised, not hand-written stubs.
 
-### Services Module
-- List categories (public)
-- List services with search/filter/pagination (public)
-- Get service details (public)
-- Create service (provider)
-- Update service (provider)
-- Delete service (provider)
-- Create category (admin)
-- Update category (admin)
-- Delete category (admin)
+## Modules
 
-### Bookings Module
-- Create booking (customer)
-- List bookings (customer/provider)
-- Get booking details
-- Cancel booking (customer)
-- Reschedule booking (customer)
-- Confirm booking (provider)
-- Start booking (provider)
-- Complete booking (provider)
+auth · users · providers (onboarding, verification, availability, dashboard) · services (catalog, categories, moderation, search) · bookings (lifecycle, capacity-checked creation, disputes) · payments (intents, webhooks, refunds, payouts, ledger, commission engine, PayDunya + mock adapters) · reviews · messaging · notifications · admin (oversight, verification, moderation, financial ops, config, analytics, disputes, audit log) · platform (public config).
 
-### Payments Module
-- Create PaymentIntent (customer)
-- Confirm payment
-- Refund payment
-- Get payment details
-- List provider payouts
-- Get provider earnings
-- PayDunya webhook handler
+## Payment / commission notes
 
-## Build Status
-- TypeScript compilation: **PASS**
-- All modules compile without errors
-- Environment configuration: `.env.example` provided
-- Database schema: Documented in `docs/DATABASE.md`
-- API contracts: Documented in `docs/API.md`
+- Provider-agnostic `PaymentProvider` interface; PayDunya + mock adapters.
+- Single global commission in basis points, **unset by default** → payments refused until an admin configures it.
+- Integer XOF arithmetic only; immutable balanced ledger; idempotency keys; conditional state updates.
+- Webhooks re-confirmed against the provider API before any state/ledger change.
+- **PayDunya capabilities are unverified** (no merchant credentials / docs access in this environment) — see `docs/PAYMENT_PROVIDERS.md`. `payments_enabled` defaults to `false`.
 
-## Payment Integration
-- Provider: PayDunya (sandbox mode)
-- Split payments: Supported
-- Commission calculation: Server-side, global rate
-- Webhook signature verification: HMAC SHA256
-- Idempotency: Supported via idempotency keys
+## Environment
+
+Only Supabase connectivity is required to boot. Business parameters live in the `platform_config` table, not the environment. See `.env.example`. The earlier required-but-unused `EMAIL_*` / `APNS_*` / `JWT_SECRET` / `ENCRYPTION_KEY` / `GLOBAL_COMMISSION_RATE` env vars were removed or made optional.
+
+## Dependencies
+
+Stripe, jsonwebtoken, bcryptjs, uuid and date-fns were removed (unused / inappropriate). The Stripe dependency is fully gone from the repository.

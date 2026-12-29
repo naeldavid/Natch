@@ -1,6 +1,5 @@
-import { Request, Response, NextFunction } from 'express';
+import type { Request, Response, NextFunction } from 'express';
 import { RateLimitError } from '../shared/errors.js';
-import { logger } from '../shared/logger.js';
 
 interface RateLimitEntry {
   count: number;
@@ -17,7 +16,6 @@ export function createRateLimiter(
   return (req: Request, res: Response, next: NextFunction) => {
     const key = `${keyPrefix}:${getClientIdentifier(req)}`;
     const now = Date.now();
-    const windowStart = now - windowMs;
 
     // Clean up expired entries periodically
     if (Math.random() < 0.01) {

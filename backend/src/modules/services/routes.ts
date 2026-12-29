@@ -1,106 +1,197 @@
-import { Router, Request, Response, NextFunction } from 'express';
-import { validateBody, validateQuery, validateParams } from '../../middleware/validation.js';
-import { asyncHandler } from '../../middleware/errorHandler.js';
-import {
-  authenticate,
-  AuthenticatedRequest,
-  adminRoute,
-  authRoute,
-  customerRoute,
-  providerRoute,
-} from '../../middleware/auth.js';
-import { apiLimiter, mutationLimiter, searchLimiter } from '../../middleware/rateLimiter.js';
-import * as serviceService from './service.js';
-import * as schemas from './schemas.js';
+import { Router } from 'express';
 import { z } from 'zod';
+import { requireAuth, type AuthenticatedRequest } from '../../middleware/auth.js';
+import { asyncHandler } from '../../middleware/errorHandler.js';
+import { validateBody, validateParams, validateQuery } from '../../middleware/validation.js';
+import { mutationLimiter, searchLimiter } from '../../middleware/rateLimiter.js';
+import { getSupabaseAdmin } from '../../shared/supabase.js';
+import * as servicesService from './service.js';
+import * as providersService from '../providers/service.js';
+import {
+  serviceInputSchema,
+  serviceSearchSchema,
+  serviceUpdateSchema,
+} from './schemas.js';
 
 const router = Router();
-router.use(apiLimiter);
 
-// Public routes
+const idParamSchema = z.object({ id: z.string().uuid() });
+
+// ---------------------------------------------------------------------------
+// Public catalog
+// ---------------------------------------------------------------------------
+
 router.get(
   '/categories',
-  searchLimiter,
-  validateQuery(z.object({ include_inactive: z.coerce.boolean().optional() })),
-  asyncHandler(async (req: Request, res: Response) => {
-    const categories = await serviceService.getCategories(req.query.include_inactive === 'true');
-    res.json({ data: categories });
-  })
+  asyncHandler(async (_req, res) => {
+    const categories = await servicesService.listCategories(getSupabaseAdmin(), {
+      withCounts: true,
+    });
+    res.json({ data: { categories } });
+  }),
 );
 
 router.get(
-  '/services',
+  '/',
   searchLimiter,
-  validateQuery(schemas.serviceSearchSchema),
-  asyncHandler(async (req: Request, res: Response) => {
-    const authHeader = req.headers.authorization;
-    const accessToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
-    const results = await serviceService.searchServices(accessToken, req.query as any);
-    res.json(results);
-  })
+  validateQuery(serviceSearchSchema),
+  asyncHandler(async (req, res) => {
+    const q = req.query as unknown as z.infer<typeof serviceSearchSchema>;
+    const result = await servicesService.searchServices(getSupabaseAdmin(), {
+      query: q.query,
+      categoryId: q.categoryId,
+      includeSubcategories: q.includeSubcategories,
+      minPrice: q.minPrice,
+      maxPrice: q.maxPrice,
+      sort: q.sort,
+      cursor: q.cursor,
+      limit: q.limit,
+    });
+    res.json({ data: result.data, meta: result.meta });
+  }),
 );
 
 router.get(
-  '/services/:id',
-  validateParams(z.object({ id: z.string().uuid() })),
-  asyncHandler(async (req: Request, res: Response) => {
-    const authHeader = req.headers.authorization;
-    const accessToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : '';
-    const service = await serviceService.getServiceDetail(req.params.id, accessToken);
-    res.json({ data: service });
-  })
+  '/featured',
+  asyncHandler(async (_req, res) => {
+    const services = await servicesService.getFeaturedServices(getSupabaseAdmin());
+    res.json({ data: { services } });
+  }),
 );
 
-// Protected routes
+router.get(
+  '/popular',
+  asyncHandler(async (_req, res) => {
+    const services = await servicesService.getPopularServices(getSupabaseAdmin());
+    res.json({ data: { services } });
+  }),
+);
+
+// NOTE: registered BEFORE /:id so "mine" is not captured as an id parameter.
+router.get(
+  '/mine',
+  requireAuth,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const status = (req.query as { status?: string }).status;
+    const services = await servicesService.listMyServices(getSupabaseAdmin(), req.user!.id, {
+      status,
+    });
+    res.json({ data: { services } });
+  }),
+);
+
+router.get(
+  '/:id',
+  validateParams(idParamSchema),
+  asyncHandler(async (req, res) => {
+    const service = await servicesService.getServiceDetail(
+      getSupabaseAdmin(),
+      req.params.id,
+    );
+    // Fire-and-forget view counter (never fails the request).
+    void servicesService.incrementViewCount(getSupabaseAdmin(), req.params.id);
+    res.json({ data: { service } });
+  }),
+);
+
+router.get(
+  '/:id/availability',
+  validateParams(idParamSchema),
+  validateQuery(
+    z.object({
+      from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    }),
+  ),
+  asyncHandler(async (req, res) => {
+    const q = req.query as { from: string; to: string };
+    const slots = await providersService.getAvailableSlots(
+      getSupabaseAdmin(),
+      req.params.id,
+      q.from,
+      q.to,
+    );
+    res.json({ data: { slots } });
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// Provider management
+// ---------------------------------------------------------------------------
+
+router.use(requireAuth);
+
 router.post(
-  '/services',
-  providerRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const service = await serviceService.createService(req.user!.id, req.headers.authorization!.slice(7), req.body);
-    res.status(201).json({ data: service });
-  })
+  '/',
+  mutationLimiter,
+  validateBody(serviceInputSchema),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const service = await servicesService.createService(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.body,
+    );
+    res.status(201).json({ data: { service } });
+  }),
 );
 
 router.patch(
-  '/services/:id',
-  validateParams(z.object({ id: z.string().uuid() })),
-  providerRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const service = await serviceService.updateService(req.params.id, req.user!.id, req.headers.authorization!.slice(7), req.body);
-    res.json({ data: service });
-  })
+  '/:id',
+  validateParams(idParamSchema),
+  validateBody(serviceUpdateSchema),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const service = await servicesService.updateService(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.params.id,
+      req.body,
+    );
+    res.json({ data: { service } });
+  }),
 );
 
-router.delete(
-  '/services/:id',
-  providerRoute(async (req: AuthenticatedRequest, res: Response) => {
-    await serviceService.deleteService(req.params.id, req.user!.id, req.headers.authorization!.slice(7));
-    res.status(204).send();
-  })
-);
-
-// Category management (Admin only)
 router.post(
-  '/categories',
-  adminRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const category = await serviceService.createCategory(req.body);
-    res.status(201).json({ data: category });
-  })
+  '/:id/submit-review',
+  validateParams(idParamSchema),
+  mutationLimiter,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    await servicesService.submitServiceForReview(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.params.id,
+    );
+    res.status(204).end();
+  }),
 );
 
-router.patch(
-  '/categories/:id',
-  validateParams(z.object({ id: z.string().uuid() })),
-  adminRoute(async (req: AuthenticatedRequest, res: Response) => {
-    const category = await serviceService.updateCategory(req.params.id, req.body);
-    res.json({ data: category });
-  })
+router.post(
+  '/:id/deactivate',
+  validateParams(idParamSchema),
+  mutationLimiter,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    await servicesService.deactivateService(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.params.id,
+      false,
+    );
+    res.status(204).end();
+  }),
 );
 
-router.delete(
-  '/categories/:id',
-  adminRoute(async (req: AuthenticatedRequest, res: Response) => {
-    await serviceService.deleteCategory(req.params.id);
-    res.status(204).send();
-  })
+router.post(
+  '/:id/activate',
+  validateParams(idParamSchema),
+  mutationLimiter,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    await servicesService.deactivateService(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.params.id,
+      true,
+    );
+    res.status(204).end();
+  }),
 );
 
 export default router;

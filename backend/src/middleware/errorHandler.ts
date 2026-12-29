@@ -1,20 +1,14 @@
-import { Request, Response, NextFunction } from 'express';
+import type { Request, Response, NextFunction } from 'express';
+import { config } from '../config/index.js';
 import { logger } from '../shared/logger.js';
+import type { AppError } from '../shared/errors.js';
 import {
-  AppError,
   isAppError,
   isOperationalError,
   ValidationError,
-  AuthenticationError,
-  AuthorizationError,
-  NotFoundError,
-  ConflictError,
-  RateLimitError,
-  PaymentError,
   InternalError,
 } from '../shared/errors.js';
 import { ZodError } from 'zod';
-import { isDevelopment } from '../config/index.js';
 
 export function errorHandler(
   err: Error,
@@ -42,7 +36,7 @@ export function errorHandler(
 
   // Unknown error
   const internalError = new InternalError('An unexpected error occurred', {
-    originalError: isDevelopment ? err.message : undefined,
+    originalError: config.isDevelopment ? err.message : undefined,
   });
   childLogger.error({ err: err.stack }, 'Unhandled error');
   return sendError(res, internalError, childLogger);
@@ -84,5 +78,3 @@ export function asyncHandler<
     Promise.resolve(fn(req, res, next)).catch(next);
   };
 }
-
-import { config } from '../config/index.js';

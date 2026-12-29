@@ -1,32 +1,73 @@
 import { z } from 'zod';
 
-export const updateProviderVerificationSchema = z.object({
-  verificationStatus: z.enum(['verified', 'suspended', 'unverified']),
-  rejectionReason: z.string().optional(),
+export const suspendUserSchema = z.object({
+  reason: z.string().min(3).max(500),
 });
 
-export const getProvidersQuerySchema = z.object({
-  page: z.coerce.number().min(1).default(1),
-  limit: z.coerce.number().min(1).max(100).default(20),
-  verificationStatus: z.enum(['unverified', 'pending_verification', 'verified', 'suspended']).optional(),
+export const verificationDecisionSchema = z.object({
+  decision: z.enum(['approve', 'reject', 'suspend']),
+  reason: z.string().max(500).optional(),
 });
 
-export const getBookingsQuerySchema = z.object({
-  page: z.coerce.number().min(1).default(1),
-  limit: z.coerce.number().min(1).max(100).default(20),
-  status: z.string().optional(),
-  providerId: z.string().uuid().optional(),
-  customerId: z.string().uuid().optional(),
+export const documentDecisionSchema = z.object({
+  decision: z.enum(['approved', 'rejected']),
+  note: z.string().max(500).optional(),
 });
 
-export const updatePlatformConfigSchema = z.object({
-  globalCommissionRate: z.number().min(0).max(100).optional(),
-  minPayoutAmountXof: z.number().int().positive().optional(),
-  maxBookingAdvanceDays: z.number().int().positive().optional(),
-  cancellationWindowHours: z.number().int().positive().optional(),
+export const moderationSchema = z.object({
+  decision: z.enum(['approved', 'rejected', 'suspended']),
+  note: z.string().max(500).optional(),
 });
 
-export type UpdateProviderVerificationInput = z.infer<typeof updateProviderVerificationSchema>;
-export type GetProvidersQuery = z.infer<typeof getProvidersQuerySchema>;
-export type GetBookingsQuery = z.infer<typeof getBookingsQuerySchema>;
-export type UpdatePlatformConfigInput = z.infer<typeof updatePlatformConfigSchema>;
+export const commissionSchema = z.object({
+  commissionBps: z.number().int().min(0).max(10000),
+});
+
+export const configUpdateSchema = z.object({
+  value: z.union([z.string(), z.number(), z.boolean()]),
+});
+
+export const payoutConfirmSchema = z.object({
+  providerReference: z.string().max(200).optional(),
+});
+
+export const payoutFailSchema = z.object({
+  reason: z.string().min(3).max(500),
+});
+
+export const refundConfirmSchema = z.object({
+  providerReference: z.string().max(200).optional(),
+});
+
+export const disputeResolveSchema = z.object({
+  resolution: z.string().min(3).max(2000),
+  resolutionType: z.enum(['full_refund', 'partial_refund', 'no_refund', 'other']),
+  refundAmountXof: z.number().int().positive().optional(),
+  finalBookingStatus: z.enum(['refunded', 'completed', 'cancelled']).optional(),
+});
+
+export const disputeStatusSchema = z.object({
+  status: z.enum(['under_review', 'closed']),
+});
+
+export const reviewReportResolveSchema = z.object({
+  action: z.enum(['actioned', 'dismissed']),
+  hideReview: z.boolean().optional(),
+});
+
+export const listQuerySchema = z.object({
+  status: z.string().max(40).optional(),
+  query: z.string().max(120).optional(),
+  role: z.string().max(20).optional(),
+  cursor: z.string().optional(),
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+});
+
+export const analyticsQuerySchema = z.object({
+  days: z.coerce.number().int().min(7).max(365).optional(),
+});
+
+export const reportQuerySchema = z.object({
+  from: z.string().optional(),
+  to: z.string().optional(),
+});

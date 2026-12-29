@@ -1,27 +1,52 @@
-import { getSupabaseAdmin, createSupabaseClient } from '../../shared/supabase.js';
+/**
+ * Authentication service — Supabase Auth is the single source of truth for
+ * credentials. The public schema NEVER stores password hashes.
+ *
+ * Roles: `customer` | `admin` in users.role. "Provider" is not a role: a
+ * customer becomes a provider by creating a provider_profiles row (see the
+ * providers module). This keeps customer and provider experiences on one
+ * account without role-switching hacks.
+ */
+
+import { createClient } from '@supabase/supabase-js';
+import { createPublicKey, createVerify } from 'node:crypto';
+import { config } from '../../config/index.js';
 import { logger } from '../../shared/logger.js';
 import {
   AuthenticationError,
-  ValidationError,
   ConflictError,
   InternalError,
+  ValidationError,
 } from '../../shared/errors.js';
-import bcrypt from 'bcryptjs';
-import { v4 as uuidv4 } from 'uuid';
+import { getSupabaseAdmin, type AdminClient } from '../../shared/supabase.js';
+import type { Database } from '../../types/database.js';
+
+export interface SessionDto {
+  accessToken: string;
+  refreshToken: string;
+  expiresIn: number;
+}
+
+export interface UserDto {
+  id: string;
+  email: string;
+  role: 'customer' | 'provider' | 'admin';
+  emailVerified: boolean;
+  phoneVerified: boolean;
+  firstName: string | null;
+  lastName: string | null;
+  avatarUrl: string | null;
+  isProvider: boolean;
+}
 
 export interface AuthResult {
-  user: {
-    id: string;
-    email: string;
-    role: 'customer' | 'provider' | 'admin';
-    emailVerified: boolean;
-  };
-  session: {
-    accessToken: string;
-    refreshToken: string;
-    expiresIn: number;
-  };
+  session: SessionDto;
+  user: UserDto;
 }
+
+// ---------------------------------------------------------------------------
+// Registration
+// ---------------------------------------------------------------------------
 
 export async function register(input: {
   email: string;
@@ -29,349 +54,452 @@ export async function register(input: {
   firstName: string;
   lastName: string;
   phone?: string;
-  role: 'customer' | 'provider';
 }): Promise<AuthResult> {
   const supabase = getSupabaseAdmin();
 
-  // Check if user already exists
-  const { data: existing } = await supabase
-    .from('users')
-    .select('id')
-    .eq('email', input.email)
-    .single();
-
-  if (existing) {
-    throw new ConflictError('An account with this email already exists');
-  }
-
-  // Hash password
-  const passwordHash = await bcrypt.hash(input.password, 12);
-
-  // Create user in Supabase Auth
-  const { data: authUser, error: authError } = await supabase.auth.admin.createUser({
+  const { data: authData, error: authError } = await supabase.auth.admin.createUser({
     email: input.email,
     password: input.password,
     email_confirm: false,
     user_metadata: {
       first_name: input.firstName,
       last_name: input.lastName,
-      role: input.role,
     },
   });
 
-  if (authError || !authUser.user) {
+  if (authError || !authData.user) {
+    if (authError?.message.toLowerCase().includes('already')) {
+      throw new ConflictError('Un compte existe déjà avec cet email');
+    }
     logger.error({ err: authError }, 'Failed to create auth user');
-    throw new InternalError('Failed to create account');
+    throw new InternalError('Échec de la création du compte');
   }
 
-  // Create user profile in public.users
-  const { data: user, error: userError } = await supabase
-    .from('users')
-    .insert({
-      id: authUser.user.id,
-      email: input.email,
-      password_hash: passwordHash,
-      role: input.role,
-      email_verified: false,
-      phone: input.phone,
-    })
-    .select()
-    .single();
+  const userId = authData.user.id;
 
-  if (userError || !user) {
-    // Cleanup auth user
-    await supabase.auth.admin.deleteUser(authUser.user.id);
-    logger.error({ err: userError }, 'Failed to create user profile');
-    throw new InternalError('Failed to create account');
+  const { error: userError } = await supabase.from('users').insert({
+    id: userId,
+    email: input.email,
+    role: 'customer',
+    phone: input.phone ?? null,
+    email_verified: false,
+  });
+
+  if (userError) {
+    // Roll back the auth user to avoid an orphan.
+    await supabase.auth.admin.deleteUser(userId);
+    logger.error({ err: userError }, 'Failed to create public user row');
+    throw new InternalError('Échec de la création du compte');
   }
 
-  // Create user profile
   await supabase.from('user_profiles').insert({
-    user_id: user.id,
+    user_id: userId,
     first_name: input.firstName,
     last_name: input.lastName,
   });
 
-  // If provider, create provider profile
-  if (input.role === 'provider') {
-    await supabase.from('provider_profiles').insert({
-      user_id: user.id,
-      verification_status: 'unverified',
-    });
-  }
+  // Sign the user in to obtain a session.
+  const session = await signInWithPassword(input.email, input.password);
+  const user = await loadUserDto(supabase, userId);
 
-  // Create session
-  const { data: session, error: sessionError } = await supabase.auth.admin.generateLink({
-    type: 'magiclink',
-    email: input.email,
-  });
-
-  // Instead, create a proper session by signing in
-  const { data: signInData, error: signInError } = await supabase.auth.signInWithPassword({
-    email: input.email,
-    password: input.password,
-  });
-
-  if (signInError || !signInData.session) {
-    logger.error({ err: signInError }, 'Failed to create session after registration');
-    throw new InternalError('Account created but failed to sign in');
-  }
-
-  logger.info({ userId: user.id, role: input.role }, 'User registered');
-
-  return {
-    user: {
-      id: user.id,
-      email: user.email,
-      role: user.role,
-      emailVerified: user.email_verified,
-    },
-    session: {
-      accessToken: signInData.session.access_token,
-      refreshToken: signInData.session.refresh_token,
-      expiresIn: signInData.session.expires_in,
-    },
-  };
+  logger.info({ userId }, 'User registered');
+  return { session, user };
 }
 
-export async function login(email: string, password: string): Promise<AuthResult> {
+// ---------------------------------------------------------------------------
+// Login
+// ---------------------------------------------------------------------------
+
+export async function login(input: {
+  email: string;
+  password: string;
+}): Promise<AuthResult> {
+  const session = await signInWithPassword(input.email, input.password);
+
   const supabase = getSupabaseAdmin();
-
-  const { data, error } = await supabase.auth.signInWithPassword({
-    email,
-    password,
-  });
-
-  if (error || !data.session || !data.user) {
-    throw new AuthenticationError('Invalid email or password');
+  const { data: authUser } = await supabase.auth.admin.getUserById(sessionUserId(session));
+  if (!authUser?.user) {
+    throw new AuthenticationError('Compte introuvable');
   }
 
-  // Get user profile with role
-  const { data: profile, error: profileError } = await supabase
-    .from('users')
-    .select('id, email, role, email_verified')
-    .eq('id', data.user.id)
-    .single();
+  // Admin bootstrap: emails listed in ADMIN_EMAILS are promoted to admin on
+  // login. This is the documented mechanism for creating the first
+  // administrators without direct database access.
+  await promoteBootstrapAdmin(supabase, authUser.user);
 
-  if (profileError || !profile) {
-    throw new AuthenticationError('User profile not found');
-  }
-
-  // Update last login
-  await supabase
-    .from('users')
-    .update({ last_login_at: new Date().toISOString() })
-    .eq('id', profile.id);
-
-  return {
-    user: {
-      id: profile.id,
-      email: profile.email,
-      role: profile.role,
-      emailVerified: profile.email_verified,
-    },
-    session: {
-      accessToken: data.session.access_token,
-      refreshToken: data.session.refresh_token,
-      expiresIn: data.session.expires_in,
-    },
-  };
+  const user = await loadUserDto(supabase, authUser.user.id);
+  return { session, user };
 }
 
-export async function signInWithApple(
-  identityToken: string,
-  authorizationCode?: string,
-  fullName?: { givenName?: string; familyName?: string }
-): Promise<AuthResult> {
-  const supabase = getSupabaseAdmin();
-
-  const { data, error } = await supabase.auth.signInWithIdToken({
-    provider: 'apple',
-    token: identityToken,
-    nonce: authorizationCode,
+async function signInWithPassword(email: string, password: string): Promise<SessionDto> {
+  const client = createClient<Database>(config.supabase.url, config.supabase.anonKey, {
+    auth: { autoRefreshToken: false, persistSession: false },
   });
 
-  if (error || !data.session || !data.user) {
-    logger.error({ err: error }, 'Apple sign in failed');
-    throw new AuthenticationError('Apple sign in failed');
-  }
-
-  // Check if user exists in our profiles
-  const { data: profile } = await supabase
-    .from('users')
-    .select('id, email, role, email_verified, apple_user_id')
-    .eq('id', data.user.id)
-    .single();
-
-  if (!profile) {
-    // New user - create profile
-    const role = 'customer'; // Default to customer for Apple sign in
-    
-    await supabase.from('users').insert({
-      id: data.user.id,
-      email: data.user.email!,
-      role,
-      email_verified: true, // Apple verifies email
-      apple_user_id: data.user.user_metadata?.apple_user_id,
-    });
-
-    await supabase.from('user_profiles').insert({
-      user_id: data.user.id,
-      first_name: fullName?.givenName || '',
-      last_name: fullName?.familyName || '',
-    });
-
-    // Note: role is 'customer' here, so this block won't execute
-    // but kept for completeness if role logic changes
-    // @ts-expect-error - intentional check for future role expansion
-    if (role === 'provider') {
-      await supabase.from('provider_profiles').insert({
-        user_id: data.user.id,
-        verification_status: 'unverified',
-      });
-    }
-
-    return {
-      user: {
-        id: data.user.id,
-        email: data.user.email!,
-        role,
-        emailVerified: true,
-      },
-      session: {
-        accessToken: data.session.access_token,
-        refreshToken: data.session.refresh_token,
-        expiresIn: data.session.expires_in,
-      },
-    };
-  }
-
-  // Update last login
-  await supabase
-    .from('users')
-    .update({ last_login_at: new Date().toISOString() })
-    .eq('id', profile.id);
-
-  return {
-    user: {
-      id: profile.id,
-      email: profile.email,
-      role: profile.role,
-      emailVerified: profile.email_verified,
-    },
-    session: {
-      accessToken: data.session.access_token,
-      refreshToken: data.session.refresh_token,
-      expiresIn: data.session.expires_in,
-    },
-  };
-}
-
-export async function refreshAccessToken(refreshToken: string): Promise<{
-  accessToken: string;
-  expiresIn: number;
-}> {
-  const supabase = getSupabaseAdmin();
-
-  const { data, error } = await supabase.auth.refreshSession({
-    refresh_token: refreshToken,
-  });
+  const { data, error } = await client.auth.signInWithPassword({ email, password });
 
   if (error || !data.session) {
-    throw new AuthenticationError('Invalid or expired refresh token');
+    if (error?.message.toLowerCase().includes('email not confirmed')) {
+      throw new AuthenticationError('Veuillez vérifier votre email avant de vous connecter');
+    }
+    throw new AuthenticationError('Email ou mot de passe incorrect');
   }
 
   return {
     accessToken: data.session.access_token,
-    expiresIn: data.session.expires_in,
+    refreshToken: data.session.refresh_token,
+    expiresIn: data.session.expires_in ?? 3600,
   };
 }
 
-export async function logout(refreshToken: string): Promise<void> {
-  const supabase = getSupabaseAdmin();
-  await supabase.auth.admin.signOut(refreshToken);
+function sessionUserId(session: SessionDto): string {
+  const payload = JSON.parse(
+    Buffer.from(session.accessToken.split('.')[1], 'base64url').toString('utf8'),
+  ) as { sub?: string };
+  if (!payload.sub) {
+    throw new InternalError('Invalid session token');
+  }
+  return payload.sub;
 }
 
-export async function requestPasswordReset(email: string): Promise<void> {
+async function promoteBootstrapAdmin(
+  supabase: AdminClient,
+  authUser: { id: string; email?: string },
+): Promise<void> {
+  if (!authUser.email || config.adminEmails.length === 0) return;
+  const email = authUser.email.toLowerCase();
+  if (!config.adminEmails.map((e) => e.toLowerCase()).includes(email)) return;
+
+  const { data: current } = await supabase
+    .from('users')
+    .select('role')
+    .eq('id', authUser.id)
+    .maybeSingle();
+
+  if (current?.role !== 'admin') {
+    await supabase
+      .from('users')
+      .update({ role: 'admin', last_login_at: new Date().toISOString() })
+      .eq('id', authUser.id);
+    await supabase.from('admin_audit_logs').insert({
+      actor_id: authUser.id,
+      actor_role: 'system',
+      action: 'admin.bootstrap_promotion',
+      resource_type: 'user',
+      resource_id: authUser.id,
+      after_values: { role: 'admin', via: 'ADMIN_EMAILS' },
+    });
+    logger.info({ userId: authUser.id }, 'Bootstrap admin promoted');
+  } else {
+    await supabase
+      .from('users')
+      .update({ last_login_at: new Date().toISOString() })
+      .eq('id', authUser.id);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Apple Sign In
+// ---------------------------------------------------------------------------
+
+const APPLE_KEYS_URL = 'https://appleid.apple.com/auth/keys';
+const APPLE_ISSUER = 'https://appleid.apple.com';
+
+interface AppleIdentityToken {
+  iss: string;
+  aud: string;
+  sub: string;
+  email?: string;
+  email_verified?: string | boolean;
+  exp: number;
+}
+
+/**
+ * Verify an Apple identity token:
+ *  1. Fetch Apple's public keys (JWKS) and match the `kid`.
+ *  2. Verify the RS256 signature with node:crypto.
+ *  3. Validate issuer, audience and expiry.
+ * No third-party dependency, no invented verification.
+ */
+async function verifyAppleIdentityToken(
+  identityToken: string,
+  expectedAudience: string,
+): Promise<AppleIdentityToken> {
+  const parts = identityToken.split('.');
+  if (parts.length !== 3) {
+    throw new AuthenticationError('Jeton Apple invalide');
+  }
+  const [headerB64, payloadB64, signatureB64] = parts;
+
+  const header = JSON.parse(
+    Buffer.from(headerB64, 'base64url').toString('utf8'),
+  ) as { alg?: string; kid?: string };
+
+  if (header.alg !== 'RS256' || !header.kid) {
+    throw new AuthenticationError('Jeton Apple invalide (algorithme)');
+  }
+
+  const keysResponse = await fetch(APPLE_KEYS_URL);
+  if (!keysResponse.ok) {
+    throw new InternalError('Impossible de vérifier le jeton Apple');
+  }
+  const keysData = (await keysResponse.json()) as {
+    keys: Array<{ kid: string; n: string; e: string; kty: string }>;
+  };
+  const jwk = keysData.keys.find((k) => k.kid === header.kid);
+  if (!jwk) {
+    throw new AuthenticationError('Jeton Apple invalide (clé inconnue)');
+  }
+
+  const publicKey = createPublicKey({
+    key: { kty: jwk.kty, n: jwk.n, e: jwk.e },
+    format: 'jwk',
+  });
+
+  const verifier = createVerify('RSA-SHA256');
+  verifier.update(`${headerB64}.${payloadB64}`);
+  if (!verifier.verify(publicKey, Buffer.from(signatureB64, 'base64url'))) {
+    throw new AuthenticationError('Signature Apple invalide');
+  }
+
+  const claims = JSON.parse(
+    Buffer.from(payloadB64, 'base64url').toString('utf8'),
+  ) as AppleIdentityToken;
+
+  if (claims.iss !== APPLE_ISSUER) {
+    throw new AuthenticationError('Jeton Apple : émetteur invalide');
+  }
+  if (claims.aud !== expectedAudience) {
+    throw new AuthenticationError('Jeton Apple : audience invalide');
+  }
+  if (claims.exp * 1000 < Date.now()) {
+    throw new AuthenticationError('Jeton Apple expiré');
+  }
+
+  return claims;
+}
+
+export async function signInWithApple(input: {
+  identityToken: string;
+  authorizationCode?: string;
+  fullName?: { givenName?: string; familyName?: string };
+}): Promise<AuthResult> {
+  const claims = await verifyAppleIdentityToken(input.identityToken, config.apns.bundleId);
+
   const supabase = getSupabaseAdmin();
 
-  const { error } = await supabase.auth.admin.generateLink({
-    type: 'recovery',
+  // 1. Existing user linked by apple_user_id
+  const { data: byApple } = await supabase
+    .from('users')
+    .select('id, email, apple_user_id')
+    .eq('apple_user_id', claims.sub)
+    .maybeSingle();
+
+  let userId = byApple?.id;
+
+  if (!userId && claims.email) {
+    // 2. Existing account with the same email: link Apple id.
+    const { data: byEmail } = await supabase
+      .from('users')
+      .select('id')
+      .eq('email', claims.email)
+      .maybeSingle();
+    if (byEmail) {
+      userId = byEmail.id;
+      await supabase
+        .from('users')
+        .update({ apple_user_id: claims.sub })
+        .eq('id', userId);
+    }
+  }
+
+  if (!userId) {
+    // 3. New user: create account. Apple requires an email; if hidden-relay
+    //    email is provided we still create the account with it.
+    if (!claims.email) {
+      throw new ValidationError('Email requis pour la création du compte');
+    }
+
+    const { data: created, error: createError } = await supabase.auth.admin.createUser({
+      email: claims.email,
+      email_confirm: true,
+      user_metadata: {
+        first_name: input.fullName?.givenName ?? '',
+        last_name: input.fullName?.familyName ?? '',
+        apple: true,
+      },
+    });
+
+    if (createError || !created.user) {
+      logger.error({ err: createError }, 'Failed to create Apple user');
+      throw new InternalError('Échec de la connexion Apple');
+    }
+
+    userId = created.user.id;
+    await supabase
+      .from('users')
+      .update({ apple_user_id: claims.sub, email_verified: true })
+      .eq('id', userId);
+    await supabase.from('user_profiles').insert({
+      user_id: userId,
+      first_name: input.fullName?.givenName ?? null,
+      last_name: input.fullName?.familyName ?? null,
+    });
+  }
+
+  // Create a session for the user (admin-generated magic link → session).
+  const session = await createSessionForUser(supabase, userId);
+  const user = await loadUserDto(supabase, userId);
+
+  logger.info({ userId, provider: 'apple' }, 'Apple sign-in');
+  return { session, user };
+}
+
+async function createSessionForUser(supabase: AdminClient, userId: string): Promise<SessionDto> {
+  const { data: userData } = await supabase.auth.admin.getUserById(userId);
+  const email = userData.user?.email;
+  if (!email) {
+    throw new InternalError('Email introuvable pour la session');
+  }
+
+  // Generate a magic link and extract the OTP to obtain a real session.
+  const { data: linkData, error: linkError } = await supabase.auth.admin.generateLink({
+    type: 'magiclink',
     email,
   });
 
-  if (error) {
-    logger.error({ err: error, email }, 'Failed to generate password reset link');
-    // Don't reveal if email exists
-    return;
+  if (linkError || !linkData.properties?.hashed_token) {
+    logger.error({ err: linkError }, 'Failed to generate session link');
+    throw new InternalError('Échec de la création de session');
   }
-}
 
-export async function confirmPasswordReset(token: string, password: string): Promise<void> {
-  const supabase = getSupabaseAdmin();
-
-  const { error } = await supabase.auth.updateUser({
-    password,
+  const client = createClient<Database>(config.supabase.url, config.supabase.anonKey, {
+    auth: { autoRefreshToken: false, persistSession: false },
   });
 
-  if (error) {
-    throw new ValidationError('Invalid or expired reset token');
-  }
-
-  // Note: In practice, you'd verify the token and get user ID from it
-  // This is simplified - the actual implementation would use the recovery token flow
-}
-
-export async function verifyEmail(token: string): Promise<void> {
-  const supabase = getSupabaseAdmin();
-
-  const { error } = await supabase.auth.verifyOtp({
-    token_hash: token,
-    type: 'email',
+  const { data: verified, error: verifyError } = await client.auth.verifyOtp({
+    type: 'magiclink',
+    token_hash: linkData.properties.hashed_token,
   });
 
-  if (error) {
-    throw new ValidationError('Invalid or expired verification token');
+  if (verifyError || !verified.session) {
+    logger.error({ err: verifyError }, 'Failed to verify session');
+    throw new InternalError('Échec de la création de session');
   }
+
+  return {
+    accessToken: verified.session.access_token,
+    refreshToken: verified.session.refresh_token,
+    expiresIn: verified.session.expires_in ?? 3600,
+  };
 }
 
-export async function verifyPhone(phone: string, code: string): Promise<void> {
-  const supabase = getSupabaseAdmin();
+// ---------------------------------------------------------------------------
+// Token refresh / logout
+// ---------------------------------------------------------------------------
 
-  const { error } = await supabase.auth.verifyOtp({
-    phone,
-    token: code,
-    type: 'sms',
+export async function refreshSession(refreshToken: string): Promise<SessionDto> {
+  const client = createClient<Database>(config.supabase.url, config.supabase.anonKey, {
+    auth: { autoRefreshToken: false, persistSession: false },
   });
 
+  const { data, error } = await client.auth.refreshSession({ refresh_token: refreshToken });
+
+  if (error || !data.session) {
+    throw new AuthenticationError('Session expirée, veuillez vous reconnecter');
+  }
+
+  return {
+    accessToken: data.session.access_token,
+    refreshToken: data.session.refresh_token,
+    expiresIn: data.session.expires_in ?? 3600,
+  };
+}
+
+export async function logout(accessToken: string): Promise<void> {
+  const client = createClient<Database>(config.supabase.url, config.supabase.anonKey, {
+    global: { headers: { Authorization: `Bearer ${accessToken}` } },
+    auth: { autoRefreshToken: false, persistSession: false },
+  });
+  // Best effort: the client discards tokens regardless.
+  await client.auth.signOut();
+}
+
+// ---------------------------------------------------------------------------
+// Password & email flows
+// ---------------------------------------------------------------------------
+
+export async function requestPasswordReset(email: string): Promise<void> {
+  const supabase = getSupabaseAdmin();
+  // Always 204 to the client; Supabase decides whether to send.
+  await supabase.auth.resetPasswordForEmail(email, {
+    redirectTo: `${config.apiUrl}/auth/reset-callback`,
+  });
+}
+
+export async function updatePassword(accessToken: string, newPassword: string): Promise<void> {
+  const client = createClient<Database>(config.supabase.url, config.supabase.anonKey, {
+    global: { headers: { Authorization: `Bearer ${accessToken}` } },
+    auth: { autoRefreshToken: false, persistSession: false },
+  });
+
+  const { error } = await client.auth.updateUser({ password: newPassword });
   if (error) {
-    throw new ValidationError('Invalid or expired verification code');
+    throw new ValidationError('Échec de la mise à jour du mot de passe');
   }
 }
 
-export async function getCurrentUser(accessToken: string) {
-  const supabase = createSupabaseClient(accessToken);
-  
-  const { data: { user }, error } = await supabase.auth.getUser();
-  
-  if (error || !user) {
-    throw new AuthenticationError('Invalid token');
+export async function resendEmailVerification(accessToken: string): Promise<void> {
+  const client = createClient<Database>(config.supabase.url, config.supabase.anonKey, {
+    global: { headers: { Authorization: `Bearer ${accessToken}` } },
+    auth: { autoRefreshToken: false, persistSession: false },
+  });
+
+  const {
+    data: { user },
+  } = await client.auth.getUser();
+  if (!user?.email) {
+    throw new AuthenticationError();
+  }
+
+  await client.auth.resend({ type: 'signup', email: user.email });
+}
+
+// ---------------------------------------------------------------------------
+// Current user
+// ---------------------------------------------------------------------------
+
+export async function loadUserDto(supabase: AdminClient, userId: string): Promise<UserDto> {
+  const { data: user } = await supabase
+    .from('users')
+    .select('id, email, role, email_verified, phone_verified')
+    .eq('id', userId)
+    .maybeSingle();
+
+  if (!user) {
+    throw new AuthenticationError('Utilisateur introuvable');
   }
 
   const { data: profile } = await supabase
-    .from('users')
-    .select('id, email, role, email_verified, phone, phone_verified')
-    .eq('id', user.id)
-    .single();
-
-  const { data: userProfile } = await supabase
     .from('user_profiles')
-    .select('*')
-    .eq('user_id', user.id)
-    .single();
+    .select('first_name, last_name, avatar_url')
+    .eq('user_id', userId)
+    .maybeSingle();
+
+  const { count: providerCount } = await supabase
+    .from('provider_profiles')
+    .select('id', { count: 'exact', head: true })
+    .eq('user_id', userId);
 
   return {
-    ...profile,
-    profile: userProfile,
+    id: user.id,
+    email: user.email,
+    role: user.role as 'customer' | 'provider' | 'admin',
+    emailVerified: user.email_verified,
+    phoneVerified: user.phone_verified,
+    firstName: profile?.first_name ?? null,
+    lastName: profile?.last_name ?? null,
+    avatarUrl: profile?.avatar_url ?? null,
+    isProvider: (providerCount ?? 0) > 0,
   };
 }

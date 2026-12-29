@@ -1,136 +1,136 @@
-import { getSupabaseAdmin, createSupabaseClient } from '../../shared/supabase.js';
-import { logger } from '../../shared/logger.js';
-import { NotFoundError, ValidationError, AuthorizationError } from '../../shared/errors.js';
+/**
+ * Users module: profile, addresses, favorites, recently viewed and account
+ * deletion.
+ *
+ * Account deletion is a SOFT delete: financial records (bookings, payments,
+ * ledger, payouts) are preserved for legal and accounting obligations, while
+ * the account is deactivated and personal profile fields are anonymized.
+ */
 
-export async function getProfile(userId: string, accessToken: string) {
-  const supabase = createSupabaseClient(accessToken);
-  
-  const { data: user, error: userError } = await supabase
+import {
+  ConflictError,
+  NotFoundError,
+  ValidationError,
+} from '../../shared/errors.js';
+import { getSupabaseAdmin } from '../../shared/supabase.js';
+import { loadUserDto, type UserDto } from '../auth/service.js';
+import type { Json } from '../../types/database.js';
+
+export async function getMyProfile(userId: string): Promise<UserDto & { phone: string | null }> {
+  const supabase = getSupabaseAdmin();
+  const user = await loadUserDto(supabase, userId);
+  const { data: userRow } = await supabase
     .from('users')
-    .select('id, email, role, email_verified, phone, phone_verified, last_login_at, created_at')
+    .select('phone')
     .eq('id', userId)
-    .single();
+    .maybeSingle();
 
-  if (userError || !user) {
-    throw new NotFoundError('User');
-  }
-
-  const { data: profile } = await supabase
-    .from('user_profiles')
-    .select('*')
-    .eq('user_id', userId)
-    .single();
-
-  return {
-    ...user,
-    profile,
-  };
+  return { ...user, phone: userRow?.phone ?? null };
 }
 
-export async function updateProfile(
+export interface UpdateProfileInput {
+  firstName?: string;
+  lastName?: string;
+  phone?: string;
+  avatarUrl?: string;
+  dateOfBirth?: string;
+  gender?: 'male' | 'female' | 'other';
+  notificationPreferences?: Record<string, unknown>;
+  privacySettings?: Record<string, unknown>;
+}
+
+export async function updateMyProfile(
   userId: string,
-  accessToken: string,
-  input: {
-    firstName?: string;
-    lastName?: string;
-    avatarUrl?: string | null;
-    dateOfBirth?: string | null;
-    gender?: string | null;
-    notificationPreferences?: Record<string, unknown>;
-  }
-) {
-  const supabase = createSupabaseClient(accessToken);
+  input: UpdateProfileInput,
+): Promise<UserDto> {
+  const supabase = getSupabaseAdmin();
 
-  const updates: Record<string, unknown> = {};
-  
-  if (input.firstName !== undefined) updates.first_name = input.firstName;
-  if (input.lastName !== undefined) updates.last_name = input.lastName;
-  if (input.avatarUrl !== undefined) updates.avatar_url = input.avatarUrl;
-  if (input.dateOfBirth !== undefined) updates.date_of_birth = input.dateOfBirth;
-  if (input.gender !== undefined) updates.gender = input.gender;
+  if (input.firstName !== undefined || input.lastName !== undefined) {
+    const { data: current } = await supabase
+      .from('user_profiles')
+      .select('first_name, last_name')
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    await supabase
+      .from('user_profiles')
+      .update({
+        first_name: input.firstName ?? current?.first_name ?? null,
+        last_name: input.lastName ?? current?.last_name ?? null,
+      })
+      .eq('user_id', userId);
+  }
+
+  if (input.avatarUrl !== undefined || input.dateOfBirth !== undefined || input.gender !== undefined) {
+    await supabase
+      .from('user_profiles')
+      .update({
+        ...(input.avatarUrl !== undefined ? { avatar_url: input.avatarUrl } : {}),
+        ...(input.dateOfBirth !== undefined ? { date_of_birth: input.dateOfBirth } : {}),
+        ...(input.gender !== undefined ? { gender: input.gender } : {}),
+      })
+      .eq('user_id', userId);
+  }
+
   if (input.notificationPreferences !== undefined) {
-    updates.notification_preferences = input.notificationPreferences;
+    await supabase
+      .from('user_profiles')
+      .update({
+        notification_preferences: input.notificationPreferences as NonNullable<Json>,
+      })
+      .eq('user_id', userId);
   }
 
-  if (Object.keys(updates).length === 0) {
-    throw new ValidationError('No fields to update');
+  if (input.privacySettings !== undefined) {
+    await supabase
+      .from('user_profiles')
+      .update({ privacy_settings: input.privacySettings as NonNullable<Json> })
+      .eq('user_id', userId);
   }
 
-  const { data, error } = await supabase
-    .from('user_profiles')
-    .update(updates)
-    .eq('user_id', userId)
-    .select()
-    .single();
-
-  if (error) {
-    logger.error({ err: error }, 'Failed to update profile');
-    throw new ValidationError('Failed to update profile');
+  if (input.phone !== undefined) {
+    await supabase.from('users').update({ phone: input.phone }).eq('id', userId);
   }
 
-  return data;
+  return loadUserDto(supabase, userId);
 }
 
-export async function deleteAccount(userId: string, accessToken: string) {
-  const supabase = createSupabaseClient(accessToken);
-  
-  // Soft delete - mark as deleted
-  const { error } = await supabase
-    .from('users')
-    .update({ 
-      deleted_at: new Date().toISOString(),
-      is_active: false,
-    })
-    .eq('id', userId);
+// ---------------------------------------------------------------------------
+// Addresses
+// ---------------------------------------------------------------------------
 
-  if (error) {
-    logger.error({ err: error }, 'Failed to delete account');
-    throw new ValidationError('Failed to delete account');
-  }
-
-  // Also revoke all sessions
-  await supabase.auth.admin.signOut(userId);
-}
-
-export async function getAddresses(userId: string, accessToken: string) {
-  const supabase = createSupabaseClient(accessToken);
-  
+export async function listAddresses(userId: string) {
+  const supabase = getSupabaseAdmin();
   const { data, error } = await supabase
     .from('booking_addresses')
     .select('*')
     .eq('user_id', userId)
     .order('is_default', { ascending: false })
-    .order('created_at', { ascending: false });
+    .order('created_at', { ascending: true });
 
   if (error) {
-    logger.error({ err: error }, 'Failed to get addresses');
-    throw new ValidationError('Failed to get addresses');
+    throw new ValidationError('Failed to list addresses');
   }
-
-  return data || [];
+  return data ?? [];
 }
 
-export async function createAddress(
-  userId: string,
-  accessToken: string,
-  input: {
-    label?: string;
-    recipientName?: string;
-    phone?: string;
-    addressLine1: string;
-    addressLine2?: string;
-    city: string;
-    region?: string;
-    postalCode?: string;
-    country?: string;
-    latitude?: number;
-    longitude?: number;
-    isDefault?: boolean;
-  }
-) {
-  const supabase = createSupabaseClient(accessToken);
+export interface AddressInput {
+  label?: string;
+  recipientName?: string;
+  phone?: string;
+  addressLine1: string;
+  addressLine2?: string;
+  city: string;
+  region?: string;
+  postalCode?: string;
+  latitude?: number;
+  longitude?: number;
+  isDefault?: boolean;
+}
 
-  // If setting as default, unset other defaults
+export async function createAddress(userId: string, input: AddressInput) {
+  const supabase = getSupabaseAdmin();
+
   if (input.isDefault) {
     await supabase
       .from('booking_addresses')
@@ -142,64 +142,41 @@ export async function createAddress(
     .from('booking_addresses')
     .insert({
       user_id: userId,
-      label: input.label,
-      recipient_name: input.recipientName,
-      phone: input.phone,
+      label: input.label ?? null,
+      recipient_name: input.recipientName ?? null,
+      phone: input.phone ?? null,
       address_line_1: input.addressLine1,
-      address_line_2: input.addressLine2,
+      address_line_2: input.addressLine2 ?? null,
       city: input.city,
-      region: input.region,
-      postal_code: input.postalCode,
-      country: input.country || 'SN',
-      latitude: input.latitude,
-      longitude: input.longitude,
-      is_default: input.isDefault || false,
+      region: input.region ?? null,
+      postal_code: input.postalCode ?? null,
+      latitude: input.latitude ?? null,
+      longitude: input.longitude ?? null,
+      is_default: input.isDefault ?? false,
     })
-    .select()
+    .select('*')
     .single();
 
-  if (error) {
-    logger.error({ err: error }, 'Failed to create address');
+  if (error || !data) {
     throw new ValidationError('Failed to create address');
   }
-
   return data;
 }
 
-export async function updateAddress(
-  userId: string,
-  addressId: string,
-  accessToken: string,
-  input: Partial<{
-    label: string;
-    recipientName: string;
-    phone: string;
-    addressLine1: string;
-    addressLine2: string;
-    city: string;
-    region: string;
-    postalCode: string;
-    country: string;
-    latitude: number;
-    longitude: number;
-    isDefault: boolean;
-  }>
-) {
-  const supabase = createSupabaseClient(accessToken);
+export async function updateAddress(userId: string, addressId: string, input: Partial<AddressInput>) {
+  const supabase = getSupabaseAdmin();
 
-  // Verify ownership
   const { data: existing } = await supabase
     .from('booking_addresses')
     .select('id')
     .eq('id', addressId)
     .eq('user_id', userId)
-    .single();
+    .maybeSingle();
 
   if (!existing) {
-    throw new NotFoundError('Address');
+    throw new NotFoundError('Address', addressId);
   }
 
-  // If setting as default, unset other defaults
   if (input.isDefault) {
     await supabase
       .from('booking_addresses')
@@ -207,42 +184,34 @@ export async function updateAddress(
       .eq('user_id', userId);
   }
 
-  const updates: Record<string, unknown> = {};
-  if (input.label !== undefined) updates.label = input.label;
-  if (input.recipientName !== undefined) updates.recipient_name = input.recipientName;
-  if (input.phone !== undefined) updates.phone = input.phone;
-  if (input.addressLine1 !== undefined) updates.address_line_1 = input.addressLine1;
-  if (input.addressLine2 !== undefined) updates.address_line_2 = input.addressLine2;
-  if (input.city !== undefined) updates.city = input.city;
-  if (input.region !== undefined) updates.region = input.region;
-  if (input.postalCode !== undefined) updates.postal_code = input.postalCode;
-  if (input.country !== undefined) updates.country = input.country;
-  if (input.latitude !== undefined) updates.latitude = input.latitude;
-  if (input.longitude !== undefined) updates.longitude = input.longitude;
-  if (input.isDefault !== undefined) updates.is_default = input.isDefault;
-
   const { data, error } = await supabase
     .from('booking_addresses')
-    .update(updates)
+    .update({
+      ...(input.label !== undefined ? { label: input.label } : {}),
+      ...(input.recipientName !== undefined ? { recipient_name: input.recipientName } : {}),
+      ...(input.phone !== undefined ? { phone: input.phone } : {}),
+      ...(input.addressLine1 !== undefined ? { address_line_1: input.addressLine1 } : {}),
+      ...(input.addressLine2 !== undefined ? { address_line_2: input.addressLine2 } : {}),
+      ...(input.city !== undefined ? { city: input.city } : {}),
+      ...(input.region !== undefined ? { region: input.region } : {}),
+      ...(input.postalCode !== undefined ? { postal_code: input.postalCode } : {}),
+      ...(input.latitude !== undefined ? { latitude: input.latitude } : {}),
+      ...(input.longitude !== undefined ? { longitude: input.longitude } : {}),
+      ...(input.isDefault !== undefined ? { is_default: input.isDefault } : {}),
+    })
     .eq('id', addressId)
-    .select()
+    .eq('user_id', userId)
+    .select('*')
     .single();
 
-  if (error) {
-    logger.error({ err: error }, 'Failed to update address');
+  if (error || !data) {
     throw new ValidationError('Failed to update address');
   }
-
   return data;
 }
 
-export async function deleteAddress(
-  userId: string,
-  addressId: string,
-  accessToken: string
-) {
-  const supabase = createSupabaseClient(accessToken);
-
+export async function deleteAddress(userId: string, addressId: string): Promise<void> {
+  const supabase = getSupabaseAdmin();
   const { error } = await supabase
     .from('booking_addresses')
     .delete()
@@ -250,7 +219,164 @@ export async function deleteAddress(
     .eq('user_id', userId);
 
   if (error) {
-    logger.error({ err: error }, 'Failed to delete address');
     throw new ValidationError('Failed to delete address');
   }
+}
+
+// ---------------------------------------------------------------------------
+// Favorites & recently viewed
+// ---------------------------------------------------------------------------
+
+export async function listFavorites(userId: string, targetType?: 'service' | 'provider') {
+  const supabase = getSupabaseAdmin();
+  let query = supabase
+    .from('favorites')
+    .select('id, target_type, target_id, created_at')
+    .eq('user_id', userId)
+    .order('created_at', { ascending: false })
+    .limit(200);
+
+  if (targetType) {
+    query = query.eq('target_type', targetType);
+  }
+
+  const { data, error } = await query;
+  if (error) {
+    throw new ValidationError('Failed to list favorites');
+  }
+  return data ?? [];
+}
+
+export async function addFavorite(
+  userId: string,
+  targetType: 'service' | 'provider',
+  targetId: string,
+): Promise<void> {
+  const supabase = getSupabaseAdmin();
+  const { error } = await supabase
+    .from('favorites')
+    .upsert(
+      { user_id: userId, target_type: targetType, target_id: targetId },
+      { onConflict: 'user_id,target_type,target_id', ignoreDuplicates: true },
+    );
+
+  if (error) {
+    throw new ValidationError('Failed to add favorite');
+  }
+}
+
+export async function removeFavorite(
+  userId: string,
+  favoriteId: string,
+): Promise<void> {
+  const supabase = getSupabaseAdmin();
+  const { error } = await supabase
+    .from('favorites')
+    .delete()
+    .eq('id', favoriteId)
+    .eq('user_id', userId);
+
+  if (error) {
+    throw new ValidationError('Failed to remove favorite');
+  }
+}
+
+export async function recordRecentlyViewed(userId: string, serviceId: string): Promise<void> {
+  const supabase = getSupabaseAdmin();
+
+  const { error } = await supabase
+    .from('recently_viewed')
+    .upsert(
+      { user_id: userId, service_id: serviceId, viewed_at: new Date().toISOString() },
+      { onConflict: 'user_id,service_id' },
+    );
+
+  if (error) {
+    // Best effort — never fail the request because of analytics.
+    return;
+  }
+
+  // Keep at most 50 entries per user.
+  const { data: stale } = await supabase
+    .from('recently_viewed')
+    .select('service_id')
+    .eq('user_id', userId)
+    .order('viewed_at', { ascending: false })
+    .range(50, 1000);
+
+  if (stale && stale.length > 0) {
+    await supabase
+      .from('recently_viewed')
+      .delete()
+      .eq('user_id', userId)
+      .in('service_id', stale.map((s) => s.service_id));
+  }
+}
+
+export async function listRecentlyViewed(userId: string, limit = 20) {
+  const supabase = getSupabaseAdmin();
+  const { data, error } = await supabase
+    .from('recently_viewed')
+    .select('service_id, viewed_at, service:services ( id, title_fr, base_price_xof, pricing_model, moderation_status, provider_id )')
+    .eq('user_id', userId)
+    .order('viewed_at', { ascending: false })
+    .limit(limit);
+
+  if (error) {
+    throw new ValidationError('Failed to list recently viewed');
+  }
+  return data ?? [];
+}
+
+// ---------------------------------------------------------------------------
+// Account deletion (soft)
+// ---------------------------------------------------------------------------
+
+export async function deleteAccount(userId: string): Promise<void> {
+  const supabase = getSupabaseAdmin();
+
+  const { data: user } = await supabase
+    .from('users')
+    .select('id, is_active')
+    .eq('id', userId)
+    .maybeSingle();
+
+  if (!user) {
+    throw new NotFoundError('User', userId);
+  }
+  if (!user.is_active) {
+    throw new ConflictError('Ce compte est déjà désactivé');
+  }
+
+  // Anonymize personal profile data (financial records are preserved by design).
+  await supabase
+    .from('user_profiles')
+    .update({
+      first_name: null,
+      last_name: null,
+      avatar_url: null,
+      date_of_birth: null,
+      gender: null,
+    })
+    .eq('user_id', userId);
+
+  await supabase
+    .from('users')
+    .update({
+      deleted_at: new Date().toISOString(),
+      is_active: false,
+      phone: null,
+      apple_user_id: null,
+    })
+    .eq('id', userId);
+
+  // Deactivate provider profiles if any (bookings history stays intact).
+  await supabase
+    .from('provider_profiles')
+    .update({ is_available: false })
+    .eq('user_id', userId);
+
+  // Note: the Supabase Auth user is kept (needed to prevent re-registration
+  // with the same email and to preserve audit trails). Hard deletion of the
+  // auth user can be performed later via a compliance process.
 }

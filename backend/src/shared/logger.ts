@@ -1,9 +1,11 @@
 import pino from 'pino';
-import { config, isDevelopment } from '../config/index.js';
+import { config } from '../config/index.js';
+
+const level = process.env.LOG_LEVEL ?? (config.isDevelopment ? 'debug' : 'info');
 
 const logger = pino({
-  level: isDevelopment ? 'debug' : 'info',
-  transport: isDevelopment
+  level,
+  transport: config.isDevelopment && level !== 'silent'
     ? {
         target: 'pino-pretty',
         options: {

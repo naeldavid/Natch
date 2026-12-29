@@ -1,419 +1,230 @@
-import { getSupabaseAdmin, createSupabaseClient } from '../../shared/supabase.js';
-import { logger } from '../../shared/logger.js';
-import { NotFoundError, ValidationError, AuthorizationError, ConflictError } from '../../shared/errors.js';
-import { v4 as uuidv4 } from 'uuid';
+/**
+ * Bookings module — the complete, server-validated booking lifecycle.
+ *
+ * Lifecycle:
+ *   pending ──provider accepts──► accepted ──payment confirmed──► confirmed
+ *     │                                │                              │
+ *     │provider rejects                │customer/provider cancels     │provider starts
+ *     ▼                                │or payment expires            ▼
+ *   rejected                           ▼                        in_progress
+ *   cancelled ◄──customer/provider cancels (per rules)              │provider completes
+ *                                                                    ▼
+ *                                                              completed
+ *
+ *   confirmed/in_progress ──► disputed ──admin resolution──► refunded | completed | cancelled
+ *
+ * Every transition is validated here (never by the client), recorded in
+ * booking_status_history and announced via notifications. Pricing always
+ * comes from the create_booking_with_capacity_check RPC (server-side catalog
+ * prices), never from client input.
+ */
 
-export interface BookingListItem {
-  id: string;
-  bookingNumber: string;
+import type { SupabaseClient } from '@supabase/supabase-js';
+import type { Database } from '../../types/database.js';
+import {
+  AuthorizationError,
+  ConflictError,
+  NotFoundError,
+  ValidationError,
+} from '../../shared/errors.js';
+import { createNotification } from '../notifications/service.js';
+import {
+  getCancellationWindowHours,
+  getMaxBookingAdvanceDays,
+  getPaymentExpiryMinutes,
+} from '../platform/config-service.js';
+import { requestRefund } from '../payments/service.js';
+
+type AdminClient = SupabaseClient<Database>;
+
+export const BOOKING_STATUSES = [
+  'pending',
+  'accepted',
+  'rejected',
+  'confirmed',
+  'in_progress',
+  'completed',
+  'cancelled',
+  'refunded',
+  'disputed',
+] as const;
+
+export type BookingStatus = (typeof BOOKING_STATUSES)[number];
+
+// ---------------------------------------------------------------------------
+// Creation
+// ---------------------------------------------------------------------------
+
+export interface CreateBookingInput {
   serviceId: string;
-  customerId: string;
-  providerId: string;
-  status: string;
-  scheduledStartAt: string;
-  scheduledEndAt: string;
-  actualStartAt: string | null;
-  actualEndAt: string | null;
-  serviceAddressId: string | null;
-  customerNotes: string | null;
-  providerNotes: string | null;
-  cancellationReason: string | null;
-  cancelledBy: string | null;
-  cancelledAt: string | null;
-  confirmedAt: string | null;
-  completedAt: string | null;
-  createdAt: string;
-  updatedAt: string;
-  service?: {
-    id: string;
-    titleFr: string;
-    primaryImageUrl: string | null;
-  };
-  customer?: {
-    id: string;
-    name: string;
-    phone: string;
-  };
-  provider?: {
-    id: string;
-    businessName: string;
-    avatarUrl: string | null;
-  };
+  scheduledStart: string; // ISO timestamptz
+  packageIds?: string[];
+  addOnIds?: string[];
   address?: {
-    addressLine1: string;
-    city: string;
-    region: string | null;
+    addressLine1?: string;
+    addressLine2?: string;
+    city?: string;
+    region?: string;
+    latitude?: number;
+    longitude?: number;
+    recipientName?: string;
+    phone?: string;
   };
-  totalAmountXof: number;
-  canCancel: boolean;
-  canReschedule: boolean;
+  customerNotes?: string;
+  idempotencyKey: string;
 }
 
 export async function createBooking(
+  supabase: AdminClient,
   customerId: string,
-  accessToken: string,
-  input: {
-    serviceId: string;
-    scheduledStartAt: string;
-    addressId?: string;
-    address?: {
-      label?: string;
-      recipientName?: string;
-      phone?: string;
-      addressLine1: string;
-      addressLine2?: string;
-      city: string;
-      region?: string;
-      postalCode?: string;
-      country?: string;
-      latitude?: number;
-      longitude?: number;
-      isDefault?: boolean;
-    };
-    customerNotes?: string;
-    selectedOptions: string[];
-    idempotencyKey: string;
+  input: CreateBookingInput,
+) {
+  const maxAdvanceDays = await getMaxBookingAdvanceDays(supabase);
+  const startsAt = new Date(input.scheduledStart);
+
+  if (Number.isNaN(startsAt.getTime())) {
+    throw new ValidationError('Date de réservation invalide');
   }
-): Promise<{ booking: BookingListItem; paymentIntent: { clientSecret: string; amountXof: number } }> {
-  const supabase = createSupabaseClient(accessToken);
-
-  // Check idempotency
-  const { data: existingBooking } = await supabase
-    .from('bookings')
-    .select('id')
-    .eq('idempotency_key', input.idempotencyKey)
-    .single();
-
-  if (existingBooking) {
-    throw new ConflictError('Booking with this idempotency key already exists');
+  if (startsAt.getTime() <= Date.now()) {
+    throw new ValidationError('La réservation doit être dans le futur');
+  }
+  const maxDate = Date.now() + maxAdvanceDays * 24 * 3600 * 1000;
+  if (startsAt.getTime() > maxDate) {
+    throw new ValidationError(
+      `Les réservations sont possibles jusqu'à ${maxAdvanceDays} jours à l'avance`,
+    );
   }
 
-  // Get service details
-  const { data: service, error: serviceError } = await supabase
-    .from('services')
-    .select(`
-      *,
-      provider:provider_profiles!services_provider_id_fkey (
-        id,
-        business_name,
-        verification_status,
-        is_available
-      ),
-      options:service_options (id, additional_price_xof),
-      locations:service_locations (id, location_type, travel_fee_xof)
-    `)
-    .eq('id', input.serviceId)
-    .single();
+  // Verify the customer exists and is active (RLS-safe explicit check).
+  const { data: customer } = await supabase
+    .from('users')
+    .select('id, is_active, deleted_at')
+    .eq('id', customerId)
+    .maybeSingle();
 
-  if (serviceError || !service) {
-    throw new NotFoundError('Service');
+  if (!customer || !customer.is_active || customer.deleted_at) {
+    throw new AuthorizationError('Compte inactif');
   }
 
-  if (!service.is_active) {
-    throw new ValidationError('Service is not available');
-  }
+  const { data: bookingId, error } = await supabase.rpc('create_booking_with_capacity_check', {
+    p_service_id: input.serviceId,
+    p_customer_id: customerId,
+    p_scheduled_start: startsAt.toISOString(),
+    p_package_ids: input.packageIds ?? [],
+    p_add_on_ids: input.addOnIds ?? [],
+    p_address_snapshot: (input.address as never) ?? undefined,
+    p_customer_notes: input.customerNotes ?? undefined,
+    p_idempotency_key: input.idempotencyKey,
+  });
 
-  if (service.provider.verification_status !== 'verified') {
-    throw new ValidationError('Provider is not verified');
-  }
-
-  if (!service.provider.is_available) {
-    throw new ValidationError('Provider is not available');
-  }
-
-  // Check availability for the requested time slot
-  const startAt = new Date(input.scheduledStartAt);
-  const dayOfWeek = startAt.getDay();
-  const timeStr = startAt.toTimeString().slice(0, 5);
-
-  const { data: availability } = await supabase
-    .from('provider_availability')
-    .select('*')
-    .eq('provider_id', service.provider.id)
-    .eq('day_of_week', dayOfWeek)
-    .eq('is_active', true)
-    .lte('start_time', timeStr)
-    .gte('end_time', timeStr);
-
-  if (!availability || availability.length === 0) {
-    throw new ValidationError('Provider is not available at the requested time');
-  }
-
-  // Check for unavailable dates
-  const dateStr = startAt.toISOString().split('T')[0];
-  const { data: unavailable } = await supabase
-    .from('provider_unavailable_dates')
-    .select('*')
-    .eq('provider_id', service.provider.id)
-    .lte('start_date', dateStr)
-    .gte('end_date', dateStr);
-
-  if (unavailable && unavailable.length > 0) {
-    throw new ValidationError('Provider is unavailable on the requested date');
-  }
-
-  // Check for conflicting bookings
-  const { data: conflicts } = await supabase
-    .from('bookings')
-    .select('id')
-    .eq('provider_id', service.provider.id)
-    .in('status', ['pending', 'confirmed', 'in_progress'])
-    .lte('scheduled_start_at', new Date(new Date(input.scheduledStartAt).getTime() + (service.estimated_duration_minutes || 60) * 60000).toISOString())
-    .gte('scheduled_end_at', input.scheduledStartAt);
-
-  if (conflicts && conflicts.length > 0) {
-    throw new ConflictError('Time slot is already booked');
-  }
-
-  // Calculate total price
-  let totalPrice = service.base_price_xof;
-  
-  // Add selected options
-  if (input.selectedOptions.length > 0) {
-    const optionIds = input.selectedOptions;
-    const { data: options } = await supabase
-      .from('service_options')
-      .select('id, additional_price_xof')
-      .in('id', optionIds)
-      .eq('service_id', input.serviceId);
-
-    if (options) {
-      totalPrice += options.reduce((sum, opt) => sum + opt.additional_price_xof, 0);
+  if (error) {
+    const message = error.message ?? '';
+    if (message.includes('SLOT_UNAVAILABLE')) {
+      throw new ConflictError("Ce créneau vient d'être réservé. Veuillez en choisir un autre.");
     }
-  }
-
-  // Add travel fee if applicable
-  if (service.locations && service.locations.length > 0) {
-    const primaryLocation = service.locations.find((l: { is_primary: boolean; location_type: string; travel_fee_xof: number }) => l.is_primary);
-    if (primaryLocation && primaryLocation.location_type === 'provider_travels') {
-      totalPrice += primaryLocation.travel_fee_xof;
+    if (message.includes('OUTSIDE_WORKING_HOURS')) {
+      throw new ConflictError('Ce créneau est en dehors des horaires du prestataire');
     }
+    if (message.includes('PROVIDER_UNAVAILABLE_ON_DATE')) {
+      throw new ConflictError('Le prestataire est indisponible à cette date');
+    }
+    if (message.includes('SERVICE_NOT_AVAILABLE')) {
+      throw new NotFoundError('Service');
+    }
+    if (message.includes('PROVIDER_NOT_AVAILABLE')) {
+      throw new ConflictError('Le prestataire n\'accepte pas actuellement de réservations');
+    }
+    if (message.includes('PACKAGE_NOT_AVAILABLE')) {
+      throw new ValidationError('Option invalide pour ce service');
+    }
+    throw new ValidationError('Échec de la création de la réservation', {
+      detail: message.slice(0, 200),
+    });
   }
 
-  // Handle address
-  let addressId = input.addressId;
-  if (!addressId && input.address) {
-    const { data: newAddress } = await supabase
-      .from('booking_addresses')
-      .insert({
-        user_id: customerId,
-        label: input.address.label,
-        recipient_name: input.address.recipientName,
-        phone: input.address.phone,
-        address_line_1: input.address.addressLine1,
-        address_line_2: input.address.addressLine2,
-        city: input.address.city,
-        region: input.address.region,
-        postal_code: input.address.postalCode,
-        country: input.address.country ?? 'SN',
-        latitude: input.address.latitude,
-        longitude: input.address.longitude,
-        is_default: input.address.isDefault ?? false,
-      })
-      .select('id')
-      .single();
-    
-    addressId = newAddress?.id;
-  }
-
-  // Calculate end time
-  const endAt = new Date(startAt.getTime() + (service.estimated_duration_minutes || 60) * 60000);
-
-  // Create booking
-  const { data: booking, error: bookingError } = await supabase
+  // Notify the provider.
+  const { data: booking } = await supabase
     .from('bookings')
-    .insert({
-      customer_id: customerId,
-      provider_id: service.provider.id,
-      service_id: input.serviceId,
-      scheduled_start_at: input.scheduledStartAt,
-      scheduled_end_at: endAt.toISOString(),
-      service_address_id: addressId,
-      customer_notes: input.customerNotes,
-      idempotency_key: input.idempotencyKey,
-      status: 'pending',
-    })
-    .select()
-    .single();
+    .select('id, booking_number, provider_profile:provider_profiles!bookings_provider_id_fkey ( user_id, business_name )')
+    .eq('id', bookingId as string)
+    .maybeSingle();
 
-  if (bookingError || !booking) {
-    logger.error({ err: bookingError }, 'Failed to create booking');
-    throw new ValidationError('Failed to create booking');
+  const providerUser = extractOne(booking?.provider_profile) as { user_id?: string } | null;
+  if (providerUser?.user_id) {
+    await createNotification(supabase, {
+      userId: providerUser.user_id,
+      type: 'booking_requested',
+      titleFr: 'Nouvelle demande de réservation',
+      bodyFr: `Une demande de réservation ${booking?.booking_number ?? ''} attend votre réponse.`,
+      data: { booking_id: bookingId },
+    });
   }
 
-  // Create payment intent
-  const { data: paymentIntent } = await supabase
-    .from('payments')
-    .insert({
-      booking_id: booking.id,
-      amount_xof: totalPrice,
-      status: 'pending',
-      idempotency_key: input.idempotencyKey,
-    })
-    .select('id, client_secret, amount_xof')
-    .single();
-
-  return {
-    booking: mapBookingToListItem(booking, service, totalPrice),
-    paymentIntent: {
-      clientSecret: paymentIntent?.client_secret || '',
-      amountXof: totalPrice,
-    },
-  };
+  return getBookingDetail(supabase, bookingId as string, {
+    userId: customerId,
+    roleIsProvider: false,
+  });
 }
 
-function mapBookingToListItem(booking: any, service: any, totalAmount: number): BookingListItem {
-  return {
-    id: booking.id,
-    bookingNumber: booking.booking_number,
-    serviceId: booking.service_id,
-    customerId: booking.customer_id,
-    providerId: booking.provider_id,
-    status: booking.status,
-    scheduledStartAt: booking.scheduled_start_at,
-    scheduledEndAt: booking.scheduled_end_at,
-    actualStartAt: booking.actual_start_at,
-    actualEndAt: booking.actual_end_at,
-    serviceAddressId: booking.service_address_id,
-    customerNotes: booking.customer_notes,
-    providerNotes: booking.provider_notes,
-    cancellationReason: booking.cancellation_reason,
-    cancelledBy: booking.cancelled_by,
-    cancelledAt: booking.cancelled_at,
-    confirmedAt: booking.confirmed_at,
-    completedAt: booking.completed_at,
-    createdAt: booking.created_at,
-    updatedAt: booking.updated_at,
-    service: service ? { id: service.id, titleFr: service.title_fr, primaryImageUrl: null } : undefined,
-    totalAmountXof: totalAmount,
-    canCancel: ['pending', 'confirmed'].includes(booking.status),
-    canReschedule: ['pending', 'confirmed'].includes(booking.status),
-  };
-}
+// ---------------------------------------------------------------------------
+// Reads
+// ---------------------------------------------------------------------------
 
-export async function getBookingDetail(bookingId: string, accessToken: string): Promise<any> {
-  const supabase = createSupabaseClient(accessToken);
-
-  const { data: booking, error } = await supabase
-    .from('bookings')
-    .select(`
-      *,
-      service:services (id, title_fr, primary_image_url),
-      customer:users!bookings_customer_id_fkey (id, email, user_profiles (first_name, last_name, avatar_url)),
-      provider:provider_profiles!bookings_provider_id_fkey (id, business_name, avatar_url, user:users!inner (email)),
-      payment:payments (id, amount_xof, status, paid_at),
-      status_history:booking_status_history (from_status, to_status, changed_by, reason, created_at),
-      address:booking_addresses (address_line_1, address_line_2, city, region, postal_code, country)
-    `)
-    .eq('id', bookingId)
-    .single();
-
-  if (error || !booking) {
-    throw new NotFoundError('Booking');
-  }
-
-  return booking;
+export interface BookingListParams {
+  role: 'customer' | 'provider';
+  status?: BookingStatus | 'active' | 'upcoming' | 'past';
+  cursor?: string;
+  limit?: number;
 }
 
 export async function listBookings(
+  supabase: AdminClient,
   userId: string,
-  accessToken: string,
-  params: {
-    status?: string;
-    role?: 'customer' | 'provider';
-    cursor?: string;
-    limit?: number;
-  }
-): Promise<{ data: BookingListItem[]; meta: { pagination: { cursor: string | null; hasMore: boolean; limit: number } } }> {
-  const supabase = createSupabaseClient(accessToken);
-
-  const role = params.role || 'customer';
-  const column = role === 'customer' ? 'customer_id' : 'provider_id';
+  params: BookingListParams,
+) {
+  const limit = Math.min(params.limit ?? 20, 50);
 
   let query = supabase
     .from('bookings')
-    .select(`
-      *,
-      service:services (id, title_fr, primary_image:service_images!inner (image_url)),
-      customer:users!bookings_customer_id_fkey (id, email, user_profiles (first_name, last_name, avatar_url)),
-      provider:provider_profiles!bookings_provider_id_fkey (id, business_name, avatar_url)
-    `, { count: 'exact' })
-    .eq(column, userId)
-    .order('scheduled_start_at', { ascending: false });
+    .select(BOOKING_LIST_SELECT)
+    .order('scheduled_start_at', { ascending: params.role === 'provider' })
+    .order('created_at', { ascending: false })
+    .limit(limit + 1);
 
-  if (params.status) {
-    const statuses = params.status.split(',');
-    query = query.in('status', statuses);
+  if (params.role === 'customer') {
+    query = query.eq('customer_id', userId);
+  } else {
+    const { data: providerProfile } = await supabase
+      .from('provider_profiles')
+      .select('id')
+      .eq('user_id', userId)
+      .maybeSingle();
+    if (!providerProfile) {
+      throw new NotFoundError('Provider profile');
+    }
+    query = query.eq('provider_id', providerProfile.id);
   }
 
-  const limit = params.limit ?? 20;
+  applyStatusFilter(query, params.status);
+
   if (params.cursor) {
-    query = query.lt('id', params.cursor);
+    query = query.lt('created_at', params.cursor);
   }
-  query = query.limit(limit + 1);
 
-  const { data, error, count } = await query;
-
+  const { data, error } = await query;
   if (error) {
-    logger.error({ err: error }, 'Failed to list bookings');
     throw new ValidationError('Failed to list bookings');
   }
 
-  const bookings = data || [];
-  const hasMore = bookings.length > limit;
-  const results = hasMore ? bookings.slice(0, limit) : bookings;
-
-  const listItems: BookingListItem[] = results.map(booking => ({
-    id: booking.id,
-    bookingNumber: booking.booking_number,
-    serviceId: booking.service_id,
-    customerId: booking.customer_id,
-    providerId: booking.provider_id,
-    status: booking.status,
-    scheduledStartAt: booking.scheduled_start_at,
-    scheduledEndAt: booking.scheduled_end_at,
-    actualStartAt: booking.actual_start_at,
-    actualEndAt: booking.actual_end_at,
-    serviceAddressId: booking.service_address_id,
-    customerNotes: booking.customer_notes,
-    providerNotes: booking.provider_notes,
-    cancellationReason: booking.cancellation_reason,
-    cancelledBy: booking.cancelled_by,
-    cancelledAt: booking.cancelled_at,
-    confirmedAt: booking.confirmed_at,
-    completedAt: booking.completed_at,
-    createdAt: booking.created_at,
-    updatedAt: booking.updated_at,
-    service: booking.service ? {
-      id: booking.service.id,
-      titleFr: booking.service.title_fr,
-      primaryImageUrl: booking.service.primary_image?.[0]?.image_url || null,
-    } : undefined,
-    customer: booking.customer ? {
-      id: booking.customer.id,
-      name: `${booking.customer.user_profiles?.first_name || ''} ${booking.customer.user_profiles?.last_name || ''}`.trim(),
-      phone: booking.customer.user_profiles?.phone || '',
-    } : undefined,
-    provider: booking.provider ? {
-      id: booking.provider.id,
-      businessName: booking.provider.business_name,
-      avatarUrl: booking.provider.avatar_url,
-    } : undefined,
-    address: booking.address ? {
-      addressLine1: booking.address.address_line_1,
-      city: booking.address.city,
-      region: booking.address.region,
-    } : undefined,
-    totalAmountXof: booking.payment?.amount_xof || 0,
-    canCancel: ['pending', 'confirmed'].includes(booking.status),
-    canReschedule: ['pending', 'confirmed'].includes(booking.status),
-  }));
+  const rows = data ?? [];
+  const hasMore = rows.length > limit;
+  const items = hasMore ? rows.slice(0, limit) : rows;
 
   return {
-    data: listItems,
+    data: items.map(mapBookingListRow),
     meta: {
       pagination: {
-        cursor: hasMore ? results[results.length - 1]?.id || null : null,
+        cursor: hasMore ? (items[items.length - 1]?.created_at as string) ?? null : null,
         hasMore,
         limit,
       },
@@ -421,266 +232,674 @@ export async function listBookings(
   };
 }
 
-export async function cancelBooking(
+function applyStatusFilter(
+  query: {
+    in: (column: string, values: readonly string[]) => typeof query;
+    gte: (column: string, value: string) => typeof query;
+    lt: (column: string, value: string) => typeof query;
+  },
+  status?: string,
+) {
+  if (!status) return;
+  const now = new Date().toISOString();
+  switch (status) {
+    case 'active':
+      query.in('status', ['pending', 'accepted', 'confirmed', 'in_progress']);
+      break;
+    case 'upcoming':
+      query.in('status', ['accepted', 'confirmed']).gte('scheduled_start_at', now);
+      break;
+    case 'past':
+      query.in('status', ['completed', 'cancelled', 'refunded']).lt('scheduled_start_at', now);
+      break;
+    default:
+      if ((BOOKING_STATUSES as readonly string[]).includes(status)) {
+        query.in('status', [status]);
+      }
+  }
+}
+
+const BOOKING_LIST_SELECT = `
+  id, booking_number, status, scheduled_start_at, scheduled_end_at,
+  total_amount_xof, created_at, payment_expires_at,
+  service:services ( id, title_fr, base_price_xof, pricing_model ),
+  customer:users!bookings_customer_id_fkey (
+    user_profiles ( first_name, last_name, avatar_url )
+  ),
+  provider_profile:provider_profiles!bookings_provider_id_fkey (
+    id, business_name, avatar_url
+  )
+`;
+
+function extractOne(value: unknown): Record<string, unknown> | null {
+  if (!value) return null;
+  if (Array.isArray(value)) return (value[0] as Record<string, unknown>) ?? null;
+  return value as Record<string, unknown>;
+}
+
+function mapBookingListRow(row: Record<string, unknown>) {
+  const service = extractOne(row.service);
+  const customer = extractOne(row.customer);
+  const customerProfile = customer ? extractOne(customer.user_profiles) : null;
+  const provider = extractOne(row.provider_profile);
+
+  return {
+    id: row.id,
+    bookingNumber: row.booking_number,
+    status: row.status,
+    scheduledStartAt: row.scheduled_start_at,
+    scheduledEndAt: row.scheduled_end_at,
+    totalAmountXof: row.total_amount_xof,
+    createdAt: row.created_at,
+    paymentExpiresAt: row.payment_expires_at,
+    service: service
+      ? {
+          id: service.id,
+          titleFr: service.title_fr,
+          basePriceXof: service.base_price_xof,
+          pricingModel: service.pricing_model,
+        }
+      : null,
+    customer: customerProfile
+      ? {
+          firstName: customerProfile.first_name,
+          lastName: customerProfile.last_name,
+          avatarUrl: customerProfile.avatar_url,
+        }
+      : null,
+    provider: provider
+      ? {
+          id: provider.id,
+          businessName: provider.business_name,
+          avatarUrl: provider.avatar_url,
+        }
+      : null,
+  };
+}
+
+export async function getBookingDetail(
+  supabase: AdminClient,
   bookingId: string,
-  userId: string,
-  accessToken: string,
-  reason: string
-): Promise<any> {
-  const supabase = createSupabaseClient(accessToken);
-
-  const { data: booking } = await supabase
-    .from('bookings')
-    .select('*')
-    .eq('id', bookingId)
-    .single();
-
-  if (!booking) {
-    throw new NotFoundError('Booking');
-  }
-
-  // Check permissions
-  const isCustomer = booking.customer_id === userId;
-  const isProvider = booking.provider_id === userId;
-
-  if (!isCustomer && !isProvider) {
-    throw new AuthorizationError('Not authorized to cancel this booking');
-  }
-
-  if (!['pending', 'confirmed'].includes(booking.status)) {
-    throw new ValidationError('Booking cannot be cancelled in current status');
-  }
-
-  const cancelledBy = isCustomer ? 'customer' : 'provider';
-  const newStatus = isCustomer ? 'cancelled_by_customer' : 'cancelled_by_provider';
-
+  viewer: { userId: string; roleIsProvider: boolean; isAdmin?: boolean },
+) {
   const { data, error } = await supabase
     .from('bookings')
+    .select(
+      `id, booking_number, status, scheduled_start_at, scheduled_end_at,
+       actual_start_at, actual_end_at, address_snapshot, customer_notes, provider_notes,
+       cancellation_reason, rejection_reason,
+       base_price_xof, packages_price_xof, add_ons_price_xof, travel_fee_xof,
+       total_amount_xof, payment_expires_at, created_at, confirmed_at, completed_at,
+       customer_id, provider_id,
+       service:services ( id, title_fr, description_fr, base_price_xof, pricing_model, estimated_duration_minutes ),
+       provider_profile:provider_profiles!bookings_provider_id_fkey (
+         id, business_name, description, city, avatar_url, verification_status,
+         average_rating, total_reviews
+       ),
+       selected_options:booking_selected_options (
+         id, option_type, name_fr_snapshot, price_xof_snapshot
+       ),
+       payment:payments (
+         id, status, amount_xof, payment_url, expires_at, paid_at,
+         commission_amount_xof, provider_amount_xof, refunded_amount_xof
+       ),
+       status_history:booking_status_history (
+         id, from_status, to_status, changed_by_role, reason, created_at
+       )`,
+    )
+    .eq('id', bookingId)
+    .maybeSingle();
+
+  if (error || !data) {
+    throw new NotFoundError('Booking', bookingId);
+  }
+
+  // Authorization: participant or admin.
+  if (!viewer.isAdmin) {
+    const isCustomer = data.customer_id === viewer.userId;
+    let isProvider = viewer.roleIsProvider;
+    if (isProvider) {
+      const { data: pp } = await supabase
+        .from('provider_profiles')
+        .select('id')
+        .eq('id', data.provider_id)
+        .eq('user_id', viewer.userId)
+        .maybeSingle();
+      isProvider = Boolean(pp);
+    }
+    if (!isCustomer && !isProvider) {
+      throw new AuthorizationError('Accès refusé à cette réservation');
+    }
+  }
+
+  const service = extractOne(data.service);
+  const provider = extractOne(data.provider_profile);
+  const payment = extractOne(data.payment);
+
+  return {
+    id: data.id,
+    bookingNumber: data.booking_number,
+    status: data.status,
+    scheduledStartAt: data.scheduled_start_at,
+    scheduledEndAt: data.scheduled_end_at,
+    actualStartAt: data.actual_start_at,
+    actualEndAt: data.actual_end_at,
+    addressSnapshot: data.address_snapshot,
+    customerNotes: data.customer_notes,
+    providerNotes: data.provider_notes,
+    cancellationReason: data.cancellation_reason,
+    rejectionReason: data.rejection_reason,
+    pricing: {
+      basePriceXof: data.base_price_xof,
+      packagesPriceXof: data.packages_price_xof,
+      addOnsPriceXof: data.add_ons_price_xof,
+      travelFeeXof: data.travel_fee_xof,
+      totalAmountXof: data.total_amount_xof,
+    },
+    paymentExpiresAt: data.payment_expires_at,
+    createdAt: data.created_at,
+    confirmedAt: data.confirmed_at,
+    completedAt: data.completed_at,
+    service: service
+      ? {
+          id: service.id,
+          titleFr: service.title_fr,
+          descriptionFr: service.description_fr,
+          basePriceXof: service.base_price_xof,
+          pricingModel: service.pricing_model,
+          estimatedDurationMinutes: service.estimated_duration_minutes,
+        }
+      : null,
+    provider: provider
+      ? {
+          id: provider.id,
+          businessName: provider.business_name,
+          description: provider.description,
+          city: provider.city,
+          avatarUrl: provider.avatar_url,
+          verificationStatus: provider.verification_status,
+          averageRating: provider.average_rating,
+          totalReviews: provider.total_reviews,
+        }
+      : null,
+    selectedOptions: (data.selected_options ?? []) as Array<{
+      id: string;
+      option_type: string;
+      name_fr_snapshot: string;
+      price_xof_snapshot: number;
+    }>,
+    payment: payment
+      ? {
+          id: payment.id,
+          status: payment.status,
+          amountXof: payment.amount_xof,
+          paymentUrl: (payment as Record<string, unknown>).payment_url,
+          expiresAt: (payment as Record<string, unknown>).expires_at,
+          paidAt: (payment as Record<string, unknown>).paid_at,
+          commissionAmountXof: payment.commission_amount_xof,
+          providerAmountXof: payment.provider_amount_xof,
+          refundedAmountXof: payment.refunded_amount_xof,
+        }
+      : null,
+    statusHistory: (data.status_history ?? []) as Array<{
+      id: string;
+      from_status: string | null;
+      to_status: string;
+      changed_by_role: string | null;
+      reason: string | null;
+      created_at: string;
+    }>,
+    viewerRole: viewer.isAdmin
+      ? 'admin'
+      : data.customer_id === viewer.userId
+        ? 'customer'
+        : 'provider',
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Transitions
+// ---------------------------------------------------------------------------
+
+async function loadBookingForTransition(
+  supabase: AdminClient,
+  bookingId: string,
+  expectedStatuses: readonly string[],
+): Promise<{
+  id: string;
+  booking_number: string;
+  status: string;
+  customer_id: string;
+  provider_id: string;
+  scheduled_start_at: string;
+  total_amount_xof: number;
+}> {
+  const { data } = await supabase
+    .from('bookings')
+    .select('id, booking_number, status, customer_id, provider_id, scheduled_start_at, total_amount_xof')
+    .eq('id', bookingId)
+    .maybeSingle();
+
+  if (!data) {
+    throw new NotFoundError('Booking', bookingId);
+  }
+  if (!expectedStatuses.includes(data.status)) {
+    throw new ConflictError(
+      `Transition impossible : statut actuel "${data.status}"`,
+    );
+  }
+  return data as {
+    id: string;
+    booking_number: string;
+    status: string;
+    customer_id: string;
+    provider_id: string;
+    scheduled_start_at: string;
+    total_amount_xof: number;
+  };
+}
+
+async function assertProviderOwnership(
+  supabase: AdminClient,
+  bookingProviderId: string,
+  userId: string,
+): Promise<void> {
+  const { data } = await supabase
+    .from('provider_profiles')
+    .select('id')
+    .eq('id', bookingProviderId)
+    .eq('user_id', userId)
+    .maybeSingle();
+
+  if (!data) {
+    throw new AuthorizationError('Cette réservation ne vous appartient pas');
+  }
+}
+
+async function recordTransition(
+  supabase: AdminClient,
+  params: {
+    bookingId: string;
+    fromStatus: string;
+    toStatus: string;
+    actorId?: string | null;
+    actorRole: 'customer' | 'provider' | 'admin' | 'system';
+    reason?: string | null;
+  },
+): Promise<void> {
+  await supabase.from('booking_status_history').insert({
+    booking_id: params.bookingId,
+    from_status: params.fromStatus,
+    to_status: params.toStatus,
+    changed_by: params.actorId ?? null,
+    changed_by_role: params.actorRole,
+    reason: params.reason ?? null,
+  });
+}
+
+async function providerUserId(
+  supabase: AdminClient,
+  providerProfileId: string,
+): Promise<string | null> {
+  const { data } = await supabase
+    .from('provider_profiles')
+    .select('user_id')
+    .eq('id', providerProfileId)
+    .maybeSingle();
+  return data?.user_id ?? null;
+}
+
+export async function acceptBooking(
+  supabase: AdminClient,
+  userId: string,
+  bookingId: string,
+) {
+  const booking = await loadBookingForTransition(supabase, bookingId, ['pending']);
+  await assertProviderOwnership(supabase, booking.provider_id, userId);
+
+  const expiryMinutes = await getPaymentExpiryMinutes(supabase);
+  const paymentExpiresAt = new Date(Date.now() + expiryMinutes * 60_000).toISOString();
+
+  const { error } = await supabase
+    .from('bookings')
+    .update({ status: 'accepted', accepted_at: new Date().toISOString(), payment_expires_at: paymentExpiresAt })
+    .eq('id', bookingId)
+    .eq('status', 'pending');
+
+  if (error) {
+    throw new ConflictError('Cette réservation a déjà été traitée');
+  }
+
+  await recordTransition(supabase, {
+    bookingId,
+    fromStatus: 'pending',
+    toStatus: 'accepted',
+    actorId: userId,
+    actorRole: 'provider',
+  });
+
+  await createNotification(supabase, {
+    userId: booking.customer_id,
+    type: 'booking_accepted',
+    titleFr: 'Réservation acceptée',
+    bodyFr: `Votre réservation ${booking.booking_number} a été acceptée. Procédez au paiement pour la confirmer.`,
+    data: { booking_id: bookingId },
+  });
+
+  return getBookingDetail(supabase, bookingId, { userId, roleIsProvider: true });
+}
+
+export async function rejectBooking(
+  supabase: AdminClient,
+  userId: string,
+  bookingId: string,
+  reason?: string,
+) {
+  const booking = await loadBookingForTransition(supabase, bookingId, ['pending']);
+  await assertProviderOwnership(supabase, booking.provider_id, userId);
+
+  const { error } = await supabase
+    .from('bookings')
     .update({
-      status: newStatus,
-      cancellation_reason: reason,
-      cancelled_by: userId,
+      status: 'rejected',
+      rejection_reason: reason ?? null,
       cancelled_at: new Date().toISOString(),
     })
     .eq('id', bookingId)
-    .select()
-    .single();
+    .eq('status', 'pending');
 
   if (error) {
-    logger.error({ err: error }, 'Failed to cancel booking');
-    throw new ValidationError('Failed to cancel booking');
+    throw new ConflictError('Cette réservation a déjà été traitée');
   }
 
-  // If payment was made, initiate refund
-  if (booking.payment?.status === 'succeeded') {
-    // Refund logic would go here
-  }
+  await recordTransition(supabase, {
+    bookingId,
+    fromStatus: 'pending',
+    toStatus: 'rejected',
+    actorId: userId,
+    actorRole: 'provider',
+    reason: reason ?? null,
+  });
 
-  return data;
+  await createNotification(supabase, {
+    userId: booking.customer_id,
+    type: 'booking_rejected',
+    titleFr: 'Réservation refusée',
+    bodyFr: reason
+      ? `Votre réservation ${booking.booking_number} a été refusée : ${reason}`
+      : `Votre réservation ${booking.booking_number} a été refusée.`,
+    data: { booking_id: bookingId },
+  });
+
+  return getBookingDetail(supabase, bookingId, { userId, roleIsProvider: true });
 }
 
-export async function rescheduleBooking(
-  bookingId: string,
+export async function cancelBooking(
+  supabase: AdminClient,
   userId: string,
-  accessToken: string,
-  newStartAt: string,
-  reason?: string
-): Promise<any> {
-  const supabase = createSupabaseClient(accessToken);
-
-  const { data: booking } = await supabase
-    .from('bookings')
-    .select('*')
-    .eq('id', bookingId)
-    .single();
-
-  if (!booking) {
-    throw new NotFoundError('Booking');
-  }
-
-  // Check permissions
-  const isCustomer = booking.customer_id === userId;
-  const isProvider = booking.provider_id === userId;
-
-  if (!isCustomer && !isProvider) {
-    throw new AuthorizationError('Not authorized to reschedule this booking');
-  }
-
-  if (!['pending', 'confirmed'].includes(booking.status)) {
-    throw new ValidationError('Booking cannot be rescheduled in current status');
-  }
-
-  // Check availability for new time
-  const startAt = new Date(newStartAt);
-  const dayOfWeek = startAt.getDay();
-  const timeStr = startAt.toTimeString().slice(0, 5);
-
-  const { data: availability } = await supabase
-    .from('provider_availability')
-    .select('*')
-    .eq('provider_id', booking.provider_id)
-    .eq('day_of_week', dayOfWeek)
-    .eq('is_active', true)
-    .lte('start_time', timeStr)
-    .gte('end_time', timeStr);
-
-  if (!availability || availability.length === 0) {
-    throw new ValidationError('Provider is not available at the requested time');
-  }
-
-  // Check for conflicts
-  const endAt = new Date(startAt.getTime() + 60 * 60000); // Default 60 min
-  const { data: conflicts } = await supabase
-    .from('bookings')
-    .select('id')
-    .eq('provider_id', booking.provider_id)
-    .in('status', ['pending', 'confirmed', 'in_progress'])
-    .lte('scheduled_start_at', endAt.toISOString())
-    .gte('scheduled_end_at', newStartAt)
-    .neq('id', bookingId);
-
-  if (conflicts && conflicts.length > 0) {
-    throw new ConflictError('Time slot is already booked');
-  }
-
-  const { data, error } = await supabase
-    .from('bookings')
-    .update({
-      scheduled_start_at: newStartAt,
-      scheduled_end_at: endAt.toISOString(),
-      customer_notes: reason ? `${booking.customer_notes || ''}\nRescheduled: ${reason}`.trim() : booking.customer_notes,
-    })
-    .eq('id', bookingId)
-    .select()
-    .single();
-
-  if (error) {
-    logger.error({ err: error }, 'Failed to reschedule booking');
-    throw new ValidationError('Failed to reschedule booking');
-  }
-
-  return data;
-}
-
-export async function confirmBooking(
   bookingId: string,
-  providerId: string,
-  accessToken: string,
-  providerNotes?: string
-): Promise<any> {
-  const supabase = createSupabaseClient(accessToken);
-
-  const { data: booking } = await supabase
+  params: { reason?: string; isAdmin?: boolean } = {},
+) {
+  const { data: bookingRow } = await supabase
     .from('bookings')
-    .select('*')
+    .select('id, status, customer_id, provider_id, scheduled_start_at, total_amount_xof')
     .eq('id', bookingId)
-    .eq('provider_id', providerId)
-    .single();
+    .maybeSingle();
 
-  if (!booking) {
-    throw new NotFoundError('Booking');
+  if (!bookingRow) {
+    throw new NotFoundError('Booking', bookingId);
   }
 
-  if (booking.status !== 'pending') {
-    throw new ValidationError('Booking cannot be confirmed in current status');
+  // Authorization
+  let actorRole: 'customer' | 'provider' | 'admin' = 'customer';
+  if (params.isAdmin) {
+    actorRole = 'admin';
+  } else {
+    if (bookingRow.customer_id === userId) {
+      actorRole = 'customer';
+    } else {
+      await assertProviderOwnership(supabase, bookingRow.provider_id, userId);
+      actorRole = 'provider';
+    }
   }
 
-  const { data, error } = await supabase
+  const cancellableStatuses: BookingStatus[] =
+    actorRole === 'customer'
+      ? ['pending', 'accepted', 'confirmed']
+      : ['pending', 'accepted', 'confirmed', 'in_progress'];
+
+  if (!cancellableStatuses.includes(bookingRow.status as BookingStatus)) {
+    throw new ConflictError('Cette réservation ne peut plus être annulée');
+  }
+
+  // Cancel first (conditional), then handle refunds. For a full automated
+  // refund, finalizeRefund moves the booking cancelled -> refunded.
+  const { error } = await supabase
     .from('bookings')
     .update({
-      status: 'confirmed',
-      provider_notes: providerNotes,
-      confirmed_at: new Date().toISOString(),
+      status: 'cancelled',
+      cancelled_at: new Date().toISOString(),
+      cancelled_by: userId,
+      cancellation_reason: params.reason ?? null,
     })
     .eq('id', bookingId)
-    .select()
-    .single();
+    .in('status', ['pending', 'accepted', 'confirmed', 'in_progress']);
 
   if (error) {
-    logger.error({ err: error }, 'Failed to confirm booking');
-    throw new ValidationError('Failed to confirm booking');
+    throw new ConflictError('Cette réservation a déjà été modifiée');
   }
 
-  return data;
+  await recordTransition(supabase, {
+    bookingId,
+    fromStatus: bookingRow.status,
+    toStatus: 'cancelled',
+    actorId: userId,
+    actorRole: actorRole,
+    reason: params.reason ?? null,
+  });
+
+  // Refund policy for confirmed bookings cancelled by the customer:
+  //  - free cancellation before the cancellation window → full refund
+  //  - after the window → no automatic refund (dispute path)
+  let refundInitiated = false;
+  if (actorRole === 'customer' && bookingRow.status === 'confirmed') {
+    const windowHours = await getCancellationWindowHours(supabase);
+    const startsAt = new Date(bookingRow.scheduled_start_at).getTime();
+    const freeCancellationDeadline = startsAt - windowHours * 3600 * 1000;
+
+    if (Date.now() <= freeCancellationDeadline) {
+      const { data: payment } = await supabase
+        .from('payments')
+        .select('id, status')
+        .eq('booking_id', bookingId)
+        .eq('status', 'succeeded')
+        .maybeSingle();
+
+      if (payment) {
+        await requestRefund(supabase, {
+          userId,
+          isAdmin: false,
+          paymentId: payment.id,
+          reason: 'customer_request',
+        });
+        refundInitiated = true;
+      }
+    }
+  }
+
+  const notifyUserId =
+    actorRole === 'customer'
+      ? await providerUserId(supabase, bookingRow.provider_id)
+      : bookingRow.customer_id;
+
+  if (notifyUserId) {
+    await createNotification(supabase, {
+      userId: notifyUserId,
+      type: 'booking_cancelled',
+      titleFr: 'Réservation annulée',
+      bodyFr: `La réservation a été annulée.${refundInitiated ? ' Un remboursement a été initié.' : ''}`,
+      data: { booking_id: bookingId },
+    });
+  }
+
+  return getBookingDetail(supabase, bookingId, { userId, roleIsProvider: actorRole === 'provider' });
 }
 
 export async function startBooking(
+  supabase: AdminClient,
+  userId: string,
   bookingId: string,
-  providerId: string,
-  accessToken: string
-): Promise<any> {
-  const supabase = createSupabaseClient(accessToken);
+) {
+  const booking = await loadBookingForTransition(supabase, bookingId, ['confirmed']);
+  await assertProviderOwnership(supabase, booking.provider_id, userId);
 
-  const { data: booking } = await supabase
+  const { error } = await supabase
     .from('bookings')
-    .select('*')
+    .update({ status: 'in_progress', actual_start_at: new Date().toISOString() })
     .eq('id', bookingId)
-    .eq('provider_id', providerId)
-    .single();
-
-  if (!booking) {
-    throw new NotFoundError('Booking');
-  }
-
-  if (booking.status !== 'confirmed') {
-    throw new ValidationError('Booking cannot be started in current status');
-  }
-
-  const { data, error } = await supabase
-    .from('bookings')
-    .update({
-      status: 'in_progress',
-      actual_start_at: new Date().toISOString(),
-    })
-    .eq('id', bookingId)
-    .select()
-    .single();
+    .eq('status', 'confirmed');
 
   if (error) {
-    logger.error({ err: error }, 'Failed to start booking');
-    throw new ValidationError('Failed to start booking');
+    throw new ConflictError('Cette réservation a déjà été modifiée');
   }
 
-  return data;
+  await recordTransition(supabase, {
+    bookingId,
+    fromStatus: 'confirmed',
+    toStatus: 'in_progress',
+    actorId: userId,
+    actorRole: 'provider',
+  });
+
+  await createNotification(supabase, {
+    userId: booking.customer_id,
+    type: 'account',
+    titleFr: 'Prestation en cours',
+    bodyFr: 'Votre prestation a démarré.',
+    data: { booking_id: bookingId },
+  });
+
+  return getBookingDetail(supabase, bookingId, { userId, roleIsProvider: true });
 }
 
 export async function completeBooking(
+  supabase: AdminClient,
+  userId: string,
   bookingId: string,
-  providerId: string,
-  accessToken: string
-): Promise<any> {
-  const supabase = createSupabaseClient(accessToken);
+) {
+  const booking = await loadBookingForTransition(supabase, bookingId, ['in_progress']);
+  await assertProviderOwnership(supabase, booking.provider_id, userId);
 
-  const { data: booking } = await supabase
+  const { error } = await supabase
     .from('bookings')
-    .select('*')
+    .update({ status: 'completed', actual_end_at: new Date().toISOString(), completed_at: new Date().toISOString() })
     .eq('id', bookingId)
-    .eq('provider_id', providerId)
-    .single();
-
-  if (!booking) {
-    throw new NotFoundError('Booking');
-  }
-
-  if (booking.status !== 'in_progress') {
-    throw new ValidationError('Booking cannot be completed in current status');
-  }
-
-  const { data, error } = await supabase
-    .from('bookings')
-    .update({
-      status: 'completed',
-      actual_end_at: new Date().toISOString(),
-      completed_at: new Date().toISOString(),
-    })
-    .eq('id', bookingId)
-    .select()
-    .single();
+    .eq('status', 'in_progress');
 
   if (error) {
-    logger.error({ err: error }, 'Failed to complete booking');
-    throw new ValidationError('Failed to complete booking');
+    throw new ConflictError('Cette réservation a déjà été modifiée');
   }
 
-  return data;
+  // Bump the provider's completed-bookings counter.
+  const { error: counterError } = await supabase.rpc('increment_completed_bookings', {
+    p_provider_id: booking.provider_id,
+  });
+  if (counterError) {
+    // Non-fatal: the counter is display-only; log and continue.
+    // (The function is defined in migration 0006.)
+  }
+
+  await recordTransition(supabase, {
+    bookingId,
+    fromStatus: 'in_progress',
+    toStatus: 'completed',
+    actorId: userId,
+    actorRole: 'provider',
+  });
+
+  await createNotification(supabase, {
+    userId: booking.customer_id,
+    type: 'booking_completed',
+    titleFr: 'Prestation terminée',
+    bodyFr: 'Votre prestation est terminée. N\'hésitez pas à laisser un avis !',
+    data: { booking_id: bookingId },
+  });
+
+  return getBookingDetail(supabase, bookingId, { userId, roleIsProvider: true });
+}
+
+export async function openDispute(
+  supabase: AdminClient,
+  userId: string,
+  bookingId: string,
+  params: { reason: string; description?: string },
+) {
+  const { data: booking } = await supabase
+    .from('bookings')
+    .select('id, status, customer_id, provider_id')
+    .eq('id', bookingId)
+    .maybeSingle();
+
+  if (!booking) {
+    throw new NotFoundError('Booking', bookingId);
+  }
+  if (booking.customer_id !== userId) {
+    await assertProviderOwnership(supabase, booking.provider_id, userId);
+  }
+  if (!['confirmed', 'in_progress', 'completed'].includes(booking.status)) {
+    throw new ConflictError('Seules les réservations confirmées ou terminées peuvent être litigieuses');
+  }
+
+  const { data: existing } = await supabase
+    .from('disputes')
+    .select('id')
+    .eq('booking_id', bookingId)
+    .in('status', ['open', 'under_review'])
+    .maybeSingle();
+
+  if (existing) {
+    throw new ConflictError('Un litige est déjà ouvert pour cette réservation');
+  }
+
+  const { data: payment } = await supabase
+    .from('payments')
+    .select('id')
+    .eq('booking_id', bookingId)
+    .eq('status', 'succeeded')
+    .maybeSingle();
+
+  const { data: dispute, error } = await supabase
+    .from('disputes')
+    .insert({
+      booking_id: bookingId,
+      payment_id: payment?.id ?? null,
+      opened_by: userId,
+      opened_by_role: booking.customer_id === userId ? 'customer' : 'provider',
+      reason: params.reason,
+      description: params.description ?? null,
+      status: 'open',
+    })
+    .select('id')
+    .single();
+
+  if (error || !dispute) {
+    throw new ValidationError('Échec de l\'ouverture du litige');
+  }
+
+  await supabase
+    .from('bookings')
+    .update({ status: 'disputed' })
+    .eq('id', bookingId)
+    .in('status', ['confirmed', 'in_progress', 'completed']);
+
+  await recordTransition(supabase, {
+    bookingId,
+    fromStatus: booking.status,
+    toStatus: 'disputed',
+    actorId: userId,
+    actorRole: booking.customer_id === userId ? 'customer' : 'provider',
+    reason: params.reason,
+  });
+
+  return { disputeId: dispute.id };
 }
