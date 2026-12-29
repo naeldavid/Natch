@@ -7,7 +7,7 @@ import XCTest
 @MainActor
 final class ViewModelTests: XCTestCase {
     private var container: ServiceContainer!
-    private let keychain = KeychainService(service: "sn.natch.tests.vm")
+    private let keychain = KeychainService(service: "sn.natch.tests.vm", inMemory: true)
 
     override func setUp() async throws {
         MockURLProtocol.reset()

@@ -6,7 +6,7 @@ import XCTest
 /// cursor pagination — all through `MockURLProtocol`.
 final class APIClientTests: XCTestCase {
     private var client: APIClient!
-    private let keychain = KeychainService(service: "sn.natch.tests")
+    private let keychain = KeychainService(service: "sn.natch.tests", inMemory: true)
 
     override func setUp() async throws {
         MockURLProtocol.reset()

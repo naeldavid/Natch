@@ -18,6 +18,7 @@ The SwiftUI app (`sn.natch.ios`, iOS 18+, French-only) compiles cleanly, its uni
 
 - **MVVM + Coordinator**: view models are `@MainActor ObservableObject`; navigation is centralised in `AppRouter` (`Sources/Core/AppRouter.swift`) with per-tab paths and modal/full-screen routes.
 - **DI**: `ServiceContainer` (`Sources/Core/ServiceContainer.swift`) is the composition root; tests inject a container over a mocked `URLSession`.
+- **Keychain**: `KeychainService` uses the system Keychain and falls back to a thread-safe in-memory store when the Keychain is unavailable (unsigned CI simulator builds fail with `errSecMissingEntitlement`); unit tests use the in-memory store explicitly so they run identically on any machine/CI.
 - **Networking**: `APIClient` wraps REST endpoints with `{ data }` / `{ data, meta }` envelope decoding, bearer tokens, proactive expiry checks, single-flight refresh (`POST /auth/refresh`), one 401 retry, idempotency keys and French `APIError` normalisation. No third-party iOS SDKs are linked (Supabase is server-side only).
 - **Configuration**: `Config/Debug.xcconfig` → `http://localhost:3000/api/v1`; `Config/Release.xcconfig` → `https://api.natch.sn/api/v1`. URLs are escaped with `$()` because `//` starts a comment in xcconfig files.
 - **Design system**: adaptive light/dark colours, typography, components, XOF/date/phone formatters, Dynamic Type and VoiceOver labels.

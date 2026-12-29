@@ -35,7 +35,13 @@ struct RootView: View {
             }
         }
         .animation(.easeInOut(duration: 0.25), value: container.currentUser?.id)
-        .task { await container.bootstrap() }
+        .task {
+            // The shared instance is not exercised by unit tests (they inject
+            // their own containers); skip the launch network call under XCTest
+            // so the test host never reaches out to localhost.
+            guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+            await container.bootstrap()
+        }
         .sheet(item: $router.sheet) { sheet in
             SheetRouter(sheet: sheet)
         }
