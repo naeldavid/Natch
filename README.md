@@ -28,6 +28,8 @@ Natch/
 | Admin dashboard | React 18, TypeScript, Vite, Tailwind CSS, TanStack Query, React Router, Recharts |
 | Payments | Provider-agnostic abstraction; PayDunya adapter + mock adapter (see `docs/PAYMENT_PROVIDERS.md`) |
 
+**Production admin dashboard:** <https://natch-on.vercel.app> (Vercel project `natch`). The backend runs on a long-lived Node host — see [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — and the iOS app ships via TestFlight / App Store.
+
 ## Business model
 
 - **Single global commission** across all providers and categories, expressed in **basis points** (10 000 = 100 %).
