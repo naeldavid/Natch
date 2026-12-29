@@ -1,0 +1,49 @@
+name: Natch
+
+options:
+  bundleIdPrefix: sn.natch
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+  groupSortPosition: top
+  developmentLanguage: fr
+  usesTabs: true
+
+# NOTE: dictionary-style targets are required — array-style generated zero
+# targets in this environment (Xcode 27 / XcodeGen quirk). Do not convert.
+targets:
+  Natch:
+    type: application
+    platform: iOS
+    sources:
+      - Sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: sn.natch.ios
+        INFOPLIST_FILE: Sources/App/Info.plist
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_VERSION: "5.9"
+        GENERATE_INFOPLIST_FILE: false
+        CODE_SIGN_STYLE: Automatic
+        IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+    configFiles:
+      Debug: Config/Debug.xcconfig
+      Release: Config/Release.xcconfig
+    scheme:
+      testTargets:
+        - NatchTests
+
+  NatchTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - Tests
+    dependencies:
+      - target: Natch
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: sn.natch.ios.tests
+        SWIFT_VERSION: "5.9"
+        GENERATE_INFOPLIST_FILE: false
+        INFOPLIST_FILE: Tests/Info.plist

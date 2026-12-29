@@ -1,0 +1,4 @@
+// Debug configuration: local backend development.
+// NOTE: `//` starts a comment in xcconfig files, so URLs must split the
+// scheme with `$()` to preserve the double slash.
+API_BASE_URL = http:/$()/localhost:3000/api/v1

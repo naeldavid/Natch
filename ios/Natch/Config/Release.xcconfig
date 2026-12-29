@@ -1,0 +1,4 @@
+// Release configuration: production backend.
+// NOTE: `//` starts a comment in xcconfig files, so URLs must split the
+// scheme with `$()` to preserve the double slash.
+API_BASE_URL = https:/$()/api.natch.sn/api/v1

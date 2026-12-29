@@ -3,8 +3,14 @@ import Security
 
 /// Secure storage for tokens and sensitive data
 final class KeychainService {
-    private let service = "sn.natch.app"
+    private let service: String
     private let accessGroup: String? = nil // Set for App Groups if needed
+
+    /// - Parameter service: keychain service name. Tests inject an isolated
+    ///   service so they never read or clear production entries.
+    init(service: String = "sn.natch.app") {
+        self.service = service
+    }
     
     private enum Keys {
         static let accessToken = "access_token"

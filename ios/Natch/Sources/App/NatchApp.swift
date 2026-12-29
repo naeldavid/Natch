@@ -1,118 +1,137 @@
 import SwiftUI
-import Supabase
 
 @main
 struct NatchApp: App {
     @StateObject private var container = ServiceContainer.shared
     @StateObject private var router = AppRouter()
-    @StateObject private var authService: AuthService
-    
-    init() {
-        // Initialize services
-        let container = ServiceContainer.shared
-        _authService = StateObject(wrappedValue: container.authService)
-    }
-    
+
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environmentObject(container)
                 .environmentObject(router)
-                .environmentObject(authService)
-                .preferredColorScheme(.light) // Support both, default light
-                .accentColor(.primary)
+                .tint(.brand)
+                .preferredColorScheme(nil)
         }
     }
 }
 
-/// Root view handling authentication state
+/// Root: decides between splash, onboarding/auth, and the authenticated
+/// customer or provider experience based on session state.
 struct RootView: View {
-    @EnvironmentObject var authService: AuthService
-    @EnvironmentObject var router: AppRouter
-    
+    @EnvironmentObject private var container: ServiceContainer
+    @EnvironmentObject private var router: AppRouter
+
     var body: some View {
         Group {
-            switch authService.authState {
-            case .checking:
+            if container.isCheckingSession {
                 SplashView()
-            case .authenticated(let user):
-                MainTabView(user: user)
-            case .unauthenticated:
-                OnboardingView()
-            case .error(let message):
-                ErrorView(message: message) {
-                    Task { await authService.checkExistingSession() }
+            } else if container.currentUser == nil {
+                AuthFlowView(container: container)
+            } else if router.providerMode && container.isProvider {
+                ProviderTabView()
+            } else {
+                MainTabView()
+            }
+        }
+        .animation(.easeInOut(duration: 0.25), value: container.currentUser?.id)
+        .task { await container.bootstrap() }
+        .sheet(item: $router.sheet) { sheet in
+            SheetRouter(sheet: sheet)
+        }
+        .fullScreenCover(item: $router.fullScreen) { fullScreen in
+            FullScreenRouter(fullScreen: fullScreen)
+        }
+    }
+}
+
+/// Renders the sheet requested by the router.
+struct SheetRouter: View {
+    @EnvironmentObject private var container: ServiceContainer
+    @EnvironmentObject private var router: AppRouter
+    let sheet: AppSheet
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                switch sheet {
+                case .notifications:
+                    NotificationsView()
+                case .editProfile:
+                    EditProfileView()
+                case .addresses:
+                    AddressesView()
+                case .settings:
+                    SettingsView()
+                case .support:
+                    SupportView()
+                case .reportReview(let reviewId):
+                    ReportReviewView(reviewId: reviewId)
                 }
             }
         }
-        .animation(.easeInOut(duration: 0.3), value: authService.authState)
+        .presentationDetents([.medium, .large])
     }
 }
 
-/// Splash screen
+/// Renders the full-screen cover requested by the router.
+struct FullScreenRouter: View {
+    @EnvironmentObject private var container: ServiceContainer
+    @EnvironmentObject private var router: AppRouter
+    let fullScreen: AppFullScreen
+
+    var body: some View {
+        switch fullScreen {
+        case .bookingFlow(let serviceId):
+            BookingFlowView(serviceId: serviceId)
+        case .serviceEditor(let serviceId):
+            ServiceEditorView(serviceId: serviceId)
+        }
+    }
+}
+
+// MARK: - Splash
+
 struct SplashView: View {
-    @State private var isAnimating = false
-    
+    @State private var animate = false
+
     var body: some View {
         ZStack {
             Color.background.ignoresSafeArea()
-            
             VStack(spacing: Spacing.lg) {
-                Image("AppIcon")
-                    .resizable()
-                    .frame(width: 120, height: 120)
-                    .clipShape(RoundedRectangle(cornerRadius: CornerRadius.lg))
-                    .scaleEffect(isAnimating ? 1.0 : 0.8)
-                    .opacity(isAnimating ? 1.0 : 0.0)
-                
-                Text("Natch")
-                    .nLargeTitle()
-                    .foregroundColor(.textPrimary)
-                    .opacity(isAnimating ? 1.0 : 0.0)
-                
-                Text("Votre marketplace de services")
-                    .nBody()
-                    .foregroundColor(.textSecondary)
-                    .opacity(isAnimating ? 1.0 : 0.0)
-                
+                ZStack {
+                    RoundedRectangle(cornerRadius: CornerRadius.xl)
+                        .fill(Color.brand)
+                        .frame(width: 96, height: 96)
+                    Text("N")
+                        .font(.system(size: 52, weight: .bold))
+                        .foregroundColor(.textInverse)
+                }
+                .scaleEffect(animate ? 1.0 : 0.85)
+                .opacity(animate ? 1.0 : 0.0)
+
+                VStack(spacing: Spacing.xs) {
+                    Text("Natch")
+                        .font(.nLargeTitle)
+                        .foregroundColor(.textPrimary)
+                    Text("Vos services, en tout confiance")
+                        .font(.nBody)
+                        .foregroundColor(.textSecondary)
+                }
+                .opacity(animate ? 1.0 : 0.0)
+
                 ProgressView()
-                    .scaleEffect(1.2)
+                    .tint(.brand)
                     .padding(.top, Spacing.xl)
+                    .opacity(animate ? 1.0 : 0.0)
             }
         }
         .onAppear {
             withAnimation(.spring(response: 0.6, dampingFraction: 0.8)) {
-                isAnimating = true
+                animate = true
             }
         }
-    }
-}
-
-/// Error view
-struct ErrorView: View {
-    let message: String
-    let retry: () -> Void
-    
-    var body: some View {
-        VStack(spacing: Spacing.lg) {
-            Image.system("exclamationmark.triangle.fill", size: 64)
-                .foregroundColor(.error)
-            
-            Text("Une erreur est survenue")
-                .nTitle2()
-                .foregroundColor(.textPrimary)
-            
-            Text(message)
-                .nBody()
-                .foregroundColor(.textSecondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, Spacing.xxl)
-            
-            Button("Réessayer", action: retry)
-                .primaryButton()
-                .padding(.horizontal, Spacing.xxl)
-        }
-        .padding(Spacing.huge)
-        .background(Color.background)
+        .accessibilityElement()
+        .accessibilityLabel("Natch")
     }
 }
