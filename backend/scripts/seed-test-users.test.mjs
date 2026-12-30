@@ -191,7 +191,103 @@ describe('Seed script safety guards', () => {
       user_metadata: {},
       email_confirmed_at: new Date().toISOString(),
       created_at: new Date().toISOString()
-    });
+    })
+  it('should allow *.dev.supabase.co URLs', async () => {
+    process.env.ALLOW_SEED = 'true';
+    process.env.NODE_ENV = 'development';
+    process.env.SUPABASE_URL = 'https://my-project.dev.supabase.co';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
+    process.env.TEST_USER_PASSWORD = 'test-password';
+    
+    await assert.doesNotReject(validateSeedEnvironment());
+  });
+
+  it('should allow *.local.supabase.co URLs', async () => {
+    process.env.ALLOW_SEED = 'true';
+    process.env.NODE_ENV = 'development';
+    process.env.SUPABASE_URL = 'https://my-project.local.supabase.co';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
+    process.env.TEST_USER_PASSWORD = 'test-password';
+    
+    await assert.doesNotReject(validateSeedEnvironment());
+  });
+
+  it('should block *.supabase.co without dev/local prefix', async () => {
+    process.env.ALLOW_SEED = 'true';
+    process.env.NODE_ENV = 'development';
+    process.env.SUPABASE_URL = 'https://my-project.supabase.co';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
+    process.env.TEST_USER_PASSWORD = 'test-password';
+    
+    await assert.rejects(
+      validateSeedEnvironment(),
+      /does not appear to be a local\/development instance/
+    );
+  });
+
+  it('should block staging.supabase.co', async () => {
+    process.env.ALLOW_SEED = 'true';
+    process.env.NODE_ENV = 'development';
+    process.env.SUPABASE_URL = 'https://staging.supabase.co';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
+    process.env.TEST_USER_PASSWORD = 'test-password';
+    
+    await assert.rejects(
+      validateSeedEnvironment(),
+      /does not appear to be a local\/development instance/
+    );
+  });
+
+  it('should block production.supabase.co', async () => {
+    process.env.ALLOW_SEED = 'true';
+    process.env.NODE_ENV = 'development';
+    process.env.SUPABASE_URL = 'https://production.supabase.co';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
+    process.env.TEST_USER_PASSWORD = 'test-password';
+    
+    await assert.rejects(
+      validateSeedEnvironment(),
+      /does not appear to be a local\/development instance/
+    );
+  });
+
+  it('should require explicit ALLOW_SEED=1 or true', async () => {
+    delete process.env.ALLOW_SEED;
+    process.env.NODE_ENV = 'development';
+    process.env.SUPABASE_URL = 'http://127.0.0.1:54321';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
+    process.env.TEST_USER_PASSWORD = 'test-password';
+    
+    await assert.rejects(
+      validateSeedEnvironment(),
+      /ALLOW_SEED environment variable not set/
+    );
+  });
+
+  it('should accept ALLOW_SEED=1', async () => {
+    process.env.ALLOW_SEED = '1';
+    process.env.NODE_ENV = 'development';
+    process.env.SUPABASE_URL = 'http://127.0.0.1:54321';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
+    process.env.TEST_USER_PASSWORD = 'test-password';
+    
+    await assert.doesNotReject(validateSeedEnvironment());
+  });
+
+  it('should reject NODE_ENV=prod', async () => {
+    process.env.ALLOW_SEED = 'true';
+    process.env.NODE_ENV = 'prod';
+    process.env.SUPABASE_URL = 'http://127.0.0.1:54321';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
+    process.env.TEST_USER_PASSWORD = 'test-password';
+    
+    await assert.rejects(
+      validateSeedEnvironment(),
+      /NODE_ENV is set to production/
+    );
+  });
+
+;
     mockSupabase.publicUsers.set(userId, {
       id: userId,
       role: 'customer',
