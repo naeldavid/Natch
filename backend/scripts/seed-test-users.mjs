@@ -26,6 +26,137 @@ import { createClient } from '@supabase/supabase-js';
 
 dotenv.config({ path: new URL('../.env', import.meta.url) });
 
+// ============================================================================
+// SAFETY GUARDS — Prevent accidental execution in production
+// ============================================================================
+
+/**
+ * Validates that the seed script is running in a safe development environment.
+ * Throws an error if any safety condition is not met.
+ */
+async function validateSeedEnvironment() {
+  // 1. Require explicit opt-in via environment variable
+  const allowSeed = process.env.ALLOW_SEED;
+  if (allowSeed !== 'true' && allowSeed !== '1') {
+    throw new Error(
+      'Seed script execution blocked: ALLOW_SEED environment variable not set.\n' +
+      'This script creates demo accounts and financial records.\n' +
+      'To run it, set ALLOW_SEED=true (development only).\n' +
+      'Example: ALLOW_SEED=true npm run seed:test-users'
+    );
+  }
+
+  // 2. Refuse to run in production NODE_ENV
+  const nodeEnv = process.env.NODE_ENV?.toLowerCase();
+  if (nodeEnv === 'production' || nodeEnv === 'prod') {
+    throw new Error(
+      'Seed script execution blocked: NODE_ENV is set to production.\n' +
+      'This script must never run against a production environment.'
+    );
+  }
+
+  // 3. Validate Supabase URL is local/development
+  const supabaseUrl = process.env.SUPABASE_URL || '';
+  const allowedHosts = [
+    'localhost',
+    '127.0.0.1',
+    '0.0.0.0',
+    '[::1]',
+    '.local',
+  ];
+  
+  let isAllowedHost = false;
+  try {
+    const url = new URL(supabaseUrl);
+    const hostname = url.hostname.toLowerCase();
+    isAllowedHost = allowedHosts.some(host => hostname === host || hostname.endsWith(host));
+    // Also allow explicit Supabase local development patterns
+    if (hostname.includes('supabase') && (hostname.includes('local') || hostname.includes('dev'))) {
+      isAllowedHost = true;
+    }
+  } catch {
+    throw new Error('Invalid SUPABASE_URL');
+  }
+  
+  if (!isAllowedHost) {
+    throw new Error(
+      `Seed script execution blocked: SUPABASE_URL (${supabaseUrl}) does not appear to be a local/development instance.\n` +
+      'This script must only run against local or explicitly approved development Supabase projects.\n' +
+      'Allowed patterns: localhost, 127.0.0.1, *.local, *.dev.supabase.co'
+    );
+  }
+
+  // 4. Verify SERVICE_ROLE_KEY is present but warn if it looks like a production key
+  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+  if (!serviceKey) {
+    throw new Error('SUPABASE_SERVICE_ROLE_KEY is required');
+  }
+  // Production keys are typically longer and have specific patterns
+  // This is a heuristic warning, not a block
+  if (serviceKey.length > 200 && !serviceKey.includes('local') && !serviceKey.includes('dev')) {
+    console.warn('⚠️  Warning: SUPABASE_SERVICE_ROLE_KEY appears to be a production key. Proceeding due to ALLOW_SEED.');
+  }
+
+  console.log('✅ Seed environment validation passed');
+  console.log(`   NODE_ENV: ${process.env.NODE_ENV || 'development'}`);
+  console.log(`   SUPABASE_URL: ${supabaseUrl}`);
+  console.log(`   ALLOW_SEED: ${allowSeed}`);
+}
+
+export { validateSeedEnvironment };
+
+/**
+ * Protects existing user accounts from unsafe modifications.
+ * Returns true if the account is new, false if it exists and was protected.
+ */
+async function protectExistingUser(supabase, email, role) {
+  const { data: existing } = await supabase.auth.admin.listUsers({ page: 1, perPage: 1000 });
+  const user = existing.users.find(u => u.email?.toLowerCase() === email.toLowerCase());
+  
+  if (user) {
+    console.log(`⚠️  User ${email} already exists — protecting from unsafe modifications`);
+    console.log(`   Existing role (auth): ${user.app_metadata?.role || user.user_metadata?.role || 'unknown'}`);
+    console.log(`   Email confirmed: ${user.email_confirmed_at ? 'yes' : 'no'}`);
+    console.log(`   Created: ${user.created_at}`);
+    
+    // Also check public.users table for role
+    const { data: publicUser } = await supabase
+      .from('users')
+      .select('role, suspended_at, suspended_reason, is_active')
+      .eq('id', user.id)
+      .maybeSingle();
+    
+    if (publicUser) {
+      console.log(`   Existing role (public): ${publicUser.role}`);
+      // Check if the user has admin role - never downgrade (check both auth and public)
+      const authRole = user.app_metadata?.role || user.user_metadata?.role;
+      if ((authRole === 'admin' || publicUser.role === 'admin') && role !== 'admin') {
+        throw new Error(`Refusing to downgrade admin user ${email} to ${role}`);
+      }
+      
+      // Check if user is suspended - never silently reactivate
+      if (publicUser.suspended_at && publicUser.is_active === false) {
+        throw new Error(
+          `User ${email} is suspended (reason: ${publicUser.suspended_reason || 'unknown'}). ` +
+          'Seed script will not reactivate suspended accounts. ' +
+          'Manually review and reactivate if intended.'
+        );
+      }
+    } else if (user.app_metadata?.role === 'admin' && role !== 'admin') {
+      // Fallback: check auth metadata if public.users not found
+      throw new Error(`Refusing to downgrade admin user ${email} to ${role}`);
+    }
+    
+    return false; // User exists, was protected
+  }
+  
+  return true; // New user, safe to create
+}
+
+export { protectExistingUser };
+
+
+
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
@@ -34,7 +165,7 @@ if (!SUPABASE_URL || !SERVICE_KEY) {
   process.exit(1);
 }
 
-const PASSWORD = process.env.TEST_USER_PASSWORD ?? 'NatchTest2026!';
+const PASSWORD = process.env.TEST_USER_PASSWORD; // No default — must be explicitly set
 
 const supabase = createClient(SUPABASE_URL, SERVICE_KEY, {
   auth: { autoRefreshToken: false, persistSession: false },
@@ -89,13 +220,35 @@ async function findAuthUserByEmail(email) {
 }
 
 async function ensureAuthUser(account) {
+  // Check if we should protect existing user
+  const isNewUser = await protectExistingUser(supabase, account.email, account.role);
+  
   const existing = await findAuthUserByEmail(account.email);
   const metadata = { first_name: account.firstName, last_name: account.lastName };
+  const password = process.env.TEST_USER_PASSWORD;
+  
+  if (!password) {
+    throw new Error('TEST_USER_PASSWORD environment variable is required. No default password for safety.');
+  }
 
-  if (existing) {
+  if (existing && !isNewUser) {
+    // User exists and was protected - only update safe metadata, never password or role
+    console.log(`   Updating safe metadata only for ${account.email}`);
     const updated = assertOk(
       await supabase.auth.admin.updateUserById(existing.id, {
-        password: PASSWORD,
+        email_confirm: true,
+        user_metadata: metadata,
+      }),
+      `update auth user metadata ${account.email}`,
+    );
+    return updated.user;
+  }
+
+  if (existing && isNewUser) {
+    // User exists but we're allowed to update (shouldn't happen with current logic, but handle it)
+    const updated = assertOk(
+      await supabase.auth.admin.updateUserById(existing.id, {
+        password,
         email_confirm: true,
         user_metadata: metadata,
       }),
@@ -107,7 +260,7 @@ async function ensureAuthUser(account) {
   const created = assertOk(
     await supabase.auth.admin.createUser({
       email: account.email,
-      password: PASSWORD,
+      password,
       email_confirm: true,
       user_metadata: metadata,
     }),
@@ -1439,6 +1592,9 @@ async function ensureDemoDiscussions({ clientUser, providerUser, bookings }) {
 }
 
 async function main() {
+  // Run all safety validations before any database/Auth operations
+  await validateSeedEnvironment();
+  
   console.log(`Seeding Natch demo dataset against ${SUPABASE_URL}`);
   const authUsers = {};
 
@@ -1486,7 +1642,12 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(`\nSeed failed: ${error.message}`);
-  process.exit(1);
-});
+// Only run main() when executed directly, not when imported for testing
+if (import.meta.url === `file://${process.argv[1]}`) {
+  main().catch((error) => {
+    console.error(`\nSeed failed: ${error.message}`);
+    process.exit(1);
+  });
+}
+
+

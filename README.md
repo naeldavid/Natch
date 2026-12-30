@@ -96,15 +96,27 @@ It requires local PostgreSQL on `:5432` and PostgREST (`brew install postgrest`)
 
 ## Demo dataset (local development)
 
-`npm run seed:test-users` (also run automatically by `npm run dev:local`) creates/refreshes the three accounts below and an idempotent demo dataset: customer address, verified provider profile with weekly availability, payout account, 6 approved services with photos, 11 bookings covering every key status (pending requests, confirmed today/upcoming, in progress, completed, rejected, cancelled), 6 succeeded payments with ledger entries, payout history (paid, processing, failed), 3 customer reviews, and a conversation with 19 messages across all bookings. All accounts share the same password:
+`npm run seed:test-users` (also run automatically by `npm run dev:local`) creates/refreshes the three accounts below and an idempotent demo dataset: customer address, verified provider profile with weekly availability, payout account, 6 approved services with photos, 11 bookings covering every key status (pending requests, confirmed today/upcoming, in progress, completed, rejected, cancelled), 6 succeeded payments with ledger entries, payout history (paid, processing, failed), 3 customer reviews, and a conversation with 19 messages across all bookings.
 
-| Role       | Email                 | Password          |
-|------------|-----------------------|-------------------|
-| Admin      | `admin@natch.sn`     | `NatchTest2026!` |
-| Customer   | `client@natch.sn`    | `NatchTest2026!` |
-| Provider   | `prestataire@natch.sn` | `NatchTest2026!` |
+**Security notice:** The seed script now requires explicit opt-in and will not run without safety validations:
 
-With the local stack running (`cd backend && npm run dev:local`), sign in with the test accounts above to see each role's entry point: `admin@natch.sn` → admin dashboard (Tableau, Utilisateurs, Modération, Réservations, Profil), `prestataire@natch.sn` → provider workspace (dashboard, services with photos, bookings, gains/décaissements), `client@natch.sn` → customer marketplace and bookings. To refresh demo data manually: `cd backend && npm run seed:test-users`.
+- `ALLOW_SEED=true` environment variable is required
+- `TEST_USER_PASSWORD` must be explicitly provided (no default)
+- `NODE_ENV=production` blocks execution
+- Non-local Supabase URLs are rejected
+- Existing accounts are protected from password/role changes
+- Suspended accounts are never silently reactivated
+
+To create local demo accounts:
+
+```bash
+cd backend
+ALLOW_SEED=true TEST_USER_PASSWORD=your_secure_password npm run seed:test-users
+```
+
+The script will output the created account emails. Use the password you provided to sign in.
+
+With the local stack running (`cd backend && npm run dev:local`), the seed runs automatically with the configured `TEST_USER_PASSWORD`.
 
 Build and test locally on macOS with Xcode / `xcodebuild` (iOS is never built in CI):
 ```bash

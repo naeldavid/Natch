@@ -11,7 +11,7 @@ This roadmap reflects the **actual** state of the repository. It is deliberately
 | Payment abstraction + commission engine + ledger | ✅ Complete | unit/integration tests; integer arithmetic; unset-by-default commission |
 | PayDunya adapter | ⚠️ Implemented, unverified | sandbox run + merchant KYC pending (see PAYMENT_PROVIDERS.md) |
 | Admin dashboard | ✅ Complete | 22 tests; typecheck/lint/build clean |
-| iOS application | ✅ Complete | Builds cleanly; 69 unit tests pass; launches on iOS Simulator |
+| iOS application | ✅ Complete | Builds cleanly; 84 unit tests pass; launches on iOS Simulator |
 | Production payments | ⛔ Disabled by design | until merchant + commission + verification complete |
 
 ## Phase 1 — Foundation ✅ (complete)
@@ -27,7 +27,7 @@ This roadmap reflects the **actual** state of the repository. It is deliberately
 
 ## Phase 2 — iOS application ✅ (complete)
 
-The SwiftUI app now compiles, passes its 69 unit tests and launches on the iOS Simulator:
+The SwiftUI app now compiles, passes its 84 unit tests and launches on the iOS Simulator:
 
 - [x] **Consolidate duplicate model declarations** into single canonical definitions
 - [x] **Align models with the backend API** — booking lifecycle (`pending/accepted/confirmed/in_progress/completed/rejected/cancelled/refunded/disputed`), payment shape without Stripe fields, provider verification statuses
@@ -35,7 +35,7 @@ The SwiftUI app now compiles, passes its 69 unit tests and launches on the iOS S
 - [x] **Wire real API calls** — availability slots, payment intents/polling with honest unavailable states, notifications, reviews, messaging
 - [x] **Implement provider/settings screens** (dashboard, services, bookings, availability, earnings, verification, payment account, reviews, settings subviews)
 - [x] **Role-aware navigation** (customer/provider tabs + router)
-- [x] **Compile and test** — 69 unit tests covering transport, view models, decoding, formatting
+- [x] **Compile and test** — 84 unit tests covering transport, view models, decoding, formatting
 - [x] **Privacy manifest** (`PrivacyInfo.xcprivacy`)
 - [ ] Optional follow-ups: UI automation tests for critical flows, Swift 6 strict concurrency mode, Supabase Realtime for messages/notifications
 

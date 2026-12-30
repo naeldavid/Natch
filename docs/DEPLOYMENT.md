@@ -131,8 +131,6 @@ open Natch.xcodeproj
 ```
 Then archive and upload via Xcode (TestFlight/App Store).
 
-> **Status caveat:** the build system is fixed, but the iOS **application source requires a data-layer rewrite** before it compiles and runs against this backend (duplicate model declarations, Stripe remnants, models misaligned with the API, mock data, stub screens). See [README](../README.md#ios-application-status) and [ROADMAP](ROADMAP.md). The backend contract is specified in [API.md](API.md).
-
 ## CI
 
 `.github/workflows/ci.yml` runs on every push/PR to `main`:
