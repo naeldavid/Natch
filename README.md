@@ -96,7 +96,7 @@ It requires local PostgreSQL on `:5432` and PostgREST (`brew install postgrest`)
 
 ### Test accounts (development only)
 
-`npm run seed:test-users` (also run automatically by `npm run dev:local`) creates/refreshes the three accounts below and their sample data (customer address, verified provider profile with weekly availability, payout account and 3 approved services). All accounts share the same password:
+`npm run seed:test-users` (also run automatically by `npm run dev:local`) creates/refreshes the three accounts below and an idempotent demo dataset: customer address, verified provider profile with weekly availability, payout account, 6 approved services with photos, 11 bookings covering every key status (pending requests, confirmed today/upcoming, in progress, completed, rejected, cancelled), 6 succeeded payments with ledger entries, payout history (paid, processing, failed), and 3 customer reviews. All accounts share the same password:
 
 | Role | Email | Password |
 |------|-------|----------|
@@ -128,7 +128,7 @@ open Natch.xcodeproj        # build & run on an iOS 18+ Simulator
 ```
 Debug builds target the local backend (`http://localhost:3000/api/v1`, see `Config/Debug.xcconfig`). Release builds target `https://api.natch.sn/api/v1` — set the `API_BASE_URL` build setting (or `Info.plist` value) to your deployed API host before archiving.
 
-With the local stack running (`cd backend && npm run dev:local`), sign in with the test accounts above to see each role's entry point: `admin@natch.sn` → admin dashboard (Tableau, Utilisateurs, Modération, Réservations, Profil), `prestataire@natch.sn` → provider workspace, `client@natch.sn` → customer marketplace.
+With the local stack running (`cd backend && npm run dev:local`), sign in with the test accounts above to see each role's entry point: `admin@natch.sn` → admin dashboard (Tableau, Utilisateurs, Modération, Réservations, Profil), `prestataire@natch.sn` → provider workspace (dashboard, services with photos, bookings, gains/décaissements), `client@natch.sn` → customer marketplace and bookings. To refresh demo data manually: `cd backend && npm run seed:test-users`.
 
 Build and test from the command line:
 ```bash

@@ -1,15 +1,22 @@
 #!/usr/bin/env node
 /**
- * Creates/refreshes the three development test accounts used by the iOS app:
+ * Creates/refreshes the development demo dataset used by the iOS app:
  *   - admin@natch.sn        (role: admin)
  *   - client@natch.sn       (role: customer)
  *   - prestataire@natch.sn  (role: provider + verified provider profile,
- *                            weekly availability, payout account and approved
- *                            sample services so the marketplace is browsable)
+ *                            weekly availability, payout account)
  *
- * Idempotent: safe to run repeatedly. Requires the database migrations to be
- * applied to the configured Supabase project (or local gateway) and the
- * password to satisfy Supabase Auth rules (min 6 chars).
+ * Also seeds a browsable demo:
+ *   - 6 approved services across categories, each with images
+ *   - 11 bookings covering every useful status (pending, accepted, confirmed
+ *     today/upcoming, in_progress, completed, rejected, cancelled)
+ *   - succeeded payments + append-only ledger entries, payout history
+ *     (paid, processing, failed) and customer reviews
+ *
+ * Idempotent: safe to run repeatedly (rows are matched by deterministic demo
+ * keys). Requires the database migrations to be applied to the configured
+ * Supabase project (or local gateway) and the password to satisfy Supabase
+ * Auth rules (min 6 chars).
  *
  * Usage:  npm run seed:test-users
  * Override: TEST_USER_PASSWORD=... npm run seed:test-users
@@ -237,8 +244,8 @@ async function ensureProviderProfile(authUser, adminUserId) {
     assertOk(await supabase.from('provider_availability').insert(slots), 'insert weekly availability');
   }
 
-  await ensureSampleServices(profile.id, adminUserId);
-  return profile;
+  const services = await ensureSampleServices(profile.id, adminUserId);
+  return { profile, services };
 }
 
 async function categoryIdBySlug(slug) {
@@ -368,12 +375,37 @@ async function ensureService(providerId, adminUserId, spec) {
     );
   }
 
+  const { data: existingImages } = await supabase
+    .from('service_images')
+    .select('id')
+    .eq('service_id', serviceId)
+    .limit(1);
+  if ((!existingImages || existingImages.length === 0) && spec.images?.length) {
+    assertOk(
+      await supabase.from('service_images').insert(
+        spec.images.map((image, index) => ({
+          service_id: serviceId,
+          image_url: image.url,
+          alt_text_fr: image.altTextFr ?? null,
+          is_primary: index === 0,
+          display_order: index,
+        })),
+      ),
+      `insert images ${spec.titleFr}`,
+    );
+  }
+
   return serviceId;
+}
+
+function demoPhoto(id) {
+  return `https://images.unsplash.com/photo-${id}?fm=jpg&fit=crop&w=1200&q=80`;
 }
 
 async function ensureSampleServices(providerId, adminUserId) {
   const specs = [
     {
+      key: 'menage',
       categorySlug: 'menage-domicile',
       titleFr: 'Ménage complet à domicile',
       descriptionFr:
@@ -382,6 +414,16 @@ async function ensureSampleServices(providerId, adminUserId) {
       basePriceXof: 15000,
       estimatedDurationMinutes: 180,
       isFeatured: true,
+      images: [
+        {
+          url: demoPhoto('1581578731548-c64695cc6952'),
+          altTextFr: 'Agent de propreté nettoyant une fenêtre',
+        },
+        {
+          url: demoPhoto('1584622650111-993a426fbf0a'),
+          altTextFr: 'Salle de bain lumineuse et impeccable',
+        },
+      ],
       packages: [
         {
           nameFr: 'Formule Essentiel',
@@ -402,6 +444,7 @@ async function ensureSampleServices(providerId, adminUserId) {
       ],
     },
     {
+      key: 'repassage',
       categorySlug: 'repassage',
       titleFr: 'Repassage à domicile',
       descriptionFr:
@@ -409,12 +452,19 @@ async function ensureSampleServices(providerId, adminUserId) {
       pricingModel: 'fixed',
       basePriceXof: 7500,
       estimatedDurationMinutes: 120,
+      images: [
+        {
+          url: demoPhoto('1489274495757-95c7c837b101'),
+          altTextFr: 'Fer à repasser sur une planche avec du linge',
+        },
+      ],
       packages: [
         { nameFr: 'Forfait 20 pièces', priceXof: 7500, durationMinutes: 120 },
         { nameFr: 'Forfait famille 40 pièces', priceXof: 14000, durationMinutes: 240 },
       ],
     },
     {
+      key: 'plomberie',
       categorySlug: 'plomberie',
       titleFr: 'Dépannage plomberie à domicile',
       descriptionFr:
@@ -422,17 +472,862 @@ async function ensureSampleServices(providerId, adminUserId) {
       pricingModel: 'starting_from',
       basePriceXof: 10000,
       estimatedDurationMinutes: 90,
+      images: [
+        {
+          url: demoPhoto('1585704032915-c3400ca199e7'),
+          altTextFr: 'Robinetterie de salle de bain chromée',
+        },
+        {
+          url: demoPhoto('1607472586893-edb57bdc0e39'),
+          altTextFr: 'Tuyauterie de plomberie sur un mur en briques',
+        },
+      ],
       addOns: [{ nameFr: 'Déplacement urgence (soir/week-end)', priceXof: 5000 }],
+    },
+    {
+      key: 'electricite',
+      categorySlug: 'electricite',
+      titleFr: 'Dépannage électrique à domicile',
+      descriptionFr:
+        'Diagnostic et réparation des pannes électriques courantes : prises, interrupteurs, luminaires et remise en sécurité du tableau.',
+      pricingModel: 'starting_from',
+      basePriceXof: 12000,
+      estimatedDurationMinutes: 90,
+      images: [
+        {
+          url: demoPhoto('1621905251189-08b45d6a269e'),
+          altTextFr: 'Électricien intervenant sur un tableau électrique',
+        },
+        {
+          url: demoPhoto('1621905252507-b35492cc74b4'),
+          altTextFr: 'Électricien équipé de son casque de chantier',
+        },
+      ],
+      addOns: [{ nameFr: 'Mise aux normes du tableau électrique', priceXof: 15000 }],
+    },
+    {
+      key: 'jardin',
+      categorySlug: 'entretien-jardin',
+      titleFr: 'Entretien de jardin',
+      descriptionFr:
+        'Tonte, désherbage, taille des haies et rempotage pour garder votre extérieur propre et agréable toute l’année.',
+      pricingModel: 'fixed',
+      basePriceXof: 18000,
+      estimatedDurationMinutes: 120,
+      images: [
+        {
+          url: demoPhoto('1416879595882-3373a0480b5b'),
+          altTextFr: 'Terreau et outillage de jardinage sur une table',
+        },
+      ],
+    },
+    {
+      key: 'bureaux',
+      categorySlug: 'nettoyage-bureaux',
+      titleFr: 'Nettoyage de bureaux',
+      descriptionFr:
+        'Entretien régulier de vos espaces professionnels : bureaux, salles de réunion, sanitaires et zones communes.',
+      pricingModel: 'fixed',
+      basePriceXof: 20000,
+      estimatedDurationMinutes: 120,
+      images: [
+        {
+          url: demoPhoto('1527515637462-cff94eecc1ac'),
+          altTextFr: 'Aspirateur en action sur une moquette de bureau',
+        },
+        {
+          url: demoPhoto('1584622650111-993a426fbf0a'),
+          altTextFr: 'Sanitaires entretenus dans un espace professionnel',
+        },
+      ],
     },
   ];
 
+  const services = {};
   for (const spec of specs) {
-    await ensureService(providerId, adminUserId, spec);
+    const id = await ensureService(providerId, adminUserId, spec);
+    services[spec.key] = { id, spec };
+  }
+  return services;
+}
+
+// ---------------------------------------------------------------------------
+// Demo dataset — bookings, payments/earnings, payouts and reviews
+// ---------------------------------------------------------------------------
+
+const DEMO_COMMISSION_BPS = 1500; // 15 % — snapshot stored on each demo payment
+
+const DEMO_ADDRESS_SNAPSHOT = {
+  addressLine1: 'Sacré-Cœur 3, Villa 128',
+  addressLine2: null,
+  city: 'Dakar',
+  region: 'Dakar',
+  recipientName: 'Awa Diop',
+  phone: '+221771234567',
+  latitude: 14.7489,
+  longitude: -17.4663,
+};
+
+function addDays(date, days) {
+  const result = new Date(date);
+  result.setDate(result.getDate() + days);
+  return result;
+}
+
+function addMinutes(date, minutes) {
+  return new Date(date.getTime() + minutes * 60_000);
+}
+
+function atLocalTime(date, hours, minutes = 0) {
+  const result = new Date(date);
+  result.setHours(hours, minutes, 0, 0);
+  return result;
+}
+
+function roundDownTo30Minutes(date) {
+  const result = new Date(date);
+  result.setSeconds(0, 0);
+  result.setMinutes(result.getMinutes() - (result.getMinutes() % 30));
+  return result;
+}
+
+function todayInProgressStart(now) {
+  const startOfDay = atLocalTime(now, 0, 0);
+  const endOfDay = atLocalTime(now, 23, 59);
+  let start = roundDownTo30Minutes(addMinutes(now, -30));
+  const earliest = new Date(startOfDay.getTime() + 9 * 60 * 60_000);
+  if (start < earliest) start = earliest;
+  const latest = addMinutes(endOfDay, -90);
+  if (start > latest) start = latest;
+  return start;
+}
+
+function buildDemoBookingSpecs(now) {
+  const daysAgo = (days, hours, minutes = 0) => atLocalTime(addDays(now, -days), hours, minutes);
+  const inDays = (days, hours, minutes = 0) => atLocalTime(addDays(now, days), hours, minutes);
+  const hoursAgo = (hours) => addMinutes(now, -hours * 60);
+
+  return [
+    {
+      key: 'menage-termine-1',
+      serviceKey: 'menage',
+      status: 'completed',
+      packageNamesFr: ['Formule Essentiel'],
+      start: daysAgo(38, 10, 0),
+      createdAt: daysAgo(41, 9, 0),
+      acceptedAt: daysAgo(41, 11, 15),
+      confirmedAt: daysAgo(41, 11, 45),
+      customerNotes: 'Merci de venir avec vos produits, appartement de 4 pièces.',
+      providerNotes: 'Intervention terminée, produits inclus.',
+      payment: { method: 'wave', paidAt: daysAgo(41, 11, 45) },
+      review: {
+        rating: 5,
+        titleFr: 'Impeccable et très professionnelle',
+        commentFr:
+          'Moussa est arrivé à l’heure et la maison n’a jamais été aussi propre. Je recommande sans hésiter !',
+        createdAt: daysAgo(36, 18, 30),
+      },
+    },
+    {
+      key: 'repassage-termine',
+      serviceKey: 'repassage',
+      status: 'completed',
+      start: daysAgo(20, 9, 30),
+      createdAt: daysAgo(23, 15, 0),
+      acceptedAt: daysAgo(23, 16, 20),
+      confirmedAt: daysAgo(23, 17, 0),
+      customerNotes: 'Deux paniers de chemises et de robes.',
+      payment: { method: 'orange_money', paidAt: daysAgo(23, 17, 0) },
+      review: {
+        rating: 4,
+        titleFr: 'Très bon repassage',
+        commentFr:
+          'Travail soigné et pliage impeccable. Un petit retard de 15 minutes, sinon parfait.',
+        response: 'Merci pour votre retour, à bientôt !',
+        respondedAt: daysAgo(18, 9, 0),
+        createdAt: daysAgo(19, 12, 0),
+      },
+    },
+    {
+      key: 'menage-termine-2',
+      serviceKey: 'menage',
+      status: 'completed',
+      addOnNamesFr: ['Nettoyage du four'],
+      start: daysAgo(8, 9, 0),
+      createdAt: daysAgo(10, 14, 0),
+      acceptedAt: daysAgo(10, 15, 0),
+      confirmedAt: daysAgo(10, 15, 30),
+      customerNotes: 'Le four n’a pas été nettoyé depuis longtemps.',
+      providerNotes: 'Four et hotte dégraissés en profondeur.',
+      payment: { method: 'wave', paidAt: daysAgo(10, 15, 30) },
+      review: {
+        rating: 5,
+        titleFr: 'Maison éclatante',
+        commentFr: 'Le four est comme neuf, équipe très minutieuse. Je referai appel à Moussa.',
+        createdAt: daysAgo(5, 10, 0),
+      },
+    },
+    {
+      key: 'plomberie-en-cours',
+      serviceKey: 'plomberie',
+      status: 'in_progress',
+      start: todayInProgressStart(now),
+      createdAt: daysAgo(2, 11, 0),
+      acceptedAt: daysAgo(2, 12, 30),
+      confirmedAt: daysAgo(2, 13, 0),
+      customerNotes: 'Fuite sous l’évier de la cuisine.',
+      payment: { method: 'wave', paidAt: daysAgo(2, 13, 0) },
+    },
+    {
+      key: 'repassage-confirme-demain',
+      serviceKey: 'repassage',
+      status: 'confirmed',
+      start: inDays(1, 9, 30),
+      createdAt: hoursAgo(24),
+      acceptedAt: hoursAgo(20),
+      confirmedAt: hoursAgo(16),
+      customerNotes: 'Deux paniers de chemises professionnelles.',
+      payment: { method: 'orange_money', paidAt: hoursAgo(16) },
+    },
+    {
+      key: 'menage-confirme-3j',
+      serviceKey: 'menage',
+      status: 'confirmed',
+      start: inDays(3, 10, 0),
+      createdAt: hoursAgo(26),
+      acceptedAt: hoursAgo(22),
+      confirmedAt: hoursAgo(18),
+      customerNotes: 'Grand ménage avant l’arrivée de la famille.',
+      payment: { method: 'wave', paidAt: hoursAgo(18) },
+    },
+    {
+      key: 'menage-en-attente-paiement',
+      serviceKey: 'menage',
+      status: 'accepted',
+      start: inDays(2, 10, 0),
+      createdAt: hoursAgo(8),
+      acceptedAt: hoursAgo(4),
+      paymentExpiresAt: addMinutes(now, 20 * 60),
+      customerNotes: 'Appartement de 3 chambres, deux salles de bain.',
+      providerNotes: 'Demande acceptée, en attente du paiement.',
+    },
+    {
+      key: 'repassage-demande-1',
+      serviceKey: 'repassage',
+      status: 'pending',
+      start: inDays(4, 11, 0),
+      createdAt: hoursAgo(2),
+      customerNotes: 'Une vingtaine de pièces, principalement des chemises.',
+    },
+    {
+      key: 'plomberie-demande-2',
+      serviceKey: 'plomberie',
+      status: 'pending',
+      addOnNamesFr: ['Déplacement urgence (soir/week-end)'],
+      start: inDays(5, 15, 0),
+      createdAt: hoursAgo(5),
+      customerNotes: 'Robinet de cuisine qui goutte, intervention en fin de journée si possible.',
+    },
+    {
+      key: 'electricite-rejetee',
+      serviceKey: 'electricite',
+      status: 'rejected',
+      start: daysAgo(3, 11, 0),
+      createdAt: daysAgo(5, 10, 0),
+      rejectedAt: daysAgo(5, 14, 0),
+      rejectionReason:
+        'Créneau indisponible : je suis déjà en intervention ce jour-là. Merci de choisir un autre horaire.',
+    },
+    {
+      key: 'bureaux-annulee',
+      serviceKey: 'bureaux',
+      status: 'cancelled',
+      start: daysAgo(8, 14, 0),
+      createdAt: daysAgo(10, 9, 0),
+      cancelledAt: daysAgo(9, 16, 0),
+      cancellationReason: 'Changement de planning dans nos locaux.',
+      cancelledBy: 'customer',
+    },
+  ];
+}
+
+async function loadDemoCatalog(services) {
+  const ids = Object.values(services).map((service) => service.id);
+  const serviceRows = assertOk(
+    await supabase
+      .from('services')
+      .select('id, title_fr, base_price_xof, estimated_duration_minutes')
+      .in('id', ids),
+    'load demo services',
+  );
+  const packages = assertOk(
+    await supabase
+      .from('service_packages')
+      .select('id, service_id, name_fr, price_xof, duration_minutes')
+      .in('service_id', ids),
+    'load demo service packages',
+  );
+  const addOns = assertOk(
+    await supabase
+      .from('service_add_ons')
+      .select('id, service_id, name_fr, price_xof')
+      .in('service_id', ids),
+    'load demo service add-ons',
+  );
+  const locations = assertOk(
+    await supabase
+      .from('service_locations')
+      .select('service_id, travel_fee_xof, is_primary')
+      .in('service_id', ids),
+    'load demo service locations',
+  );
+  return { services, serviceRows, packages, addOns, locations };
+}
+
+function buildStatusHistory(spec, ids, timeline) {
+  const entries = [];
+  const push = (from, to, at, role, userId, reason = null) => {
+    if (!at) return;
+    entries.push({
+      booking_id: ids.bookingId,
+      from_status: from,
+      to_status: to,
+      changed_by: userId,
+      changed_by_role: role,
+      reason,
+      created_at: at.toISOString(),
+    });
+  };
+
+  push(null, 'pending', timeline.created, 'customer', ids.customerId);
+
+  if (['accepted', 'confirmed', 'in_progress', 'completed'].includes(spec.status)) {
+    push('pending', 'accepted', timeline.accepted, 'provider', ids.providerUserId);
+  }
+  if (['confirmed', 'in_progress', 'completed'].includes(spec.status)) {
+    push('accepted', 'confirmed', timeline.confirmed, 'system', null, 'Paiement confirmé');
+  }
+  if (['in_progress', 'completed'].includes(spec.status)) {
+    push('confirmed', 'in_progress', timeline.actualStart, 'provider', ids.providerUserId);
+  }
+  if (spec.status === 'completed') {
+    push('in_progress', 'completed', timeline.completed, 'provider', ids.providerUserId);
+  }
+  if (spec.status === 'rejected') {
+    push('pending', 'rejected', timeline.rejected, 'provider', ids.providerUserId, spec.rejectionReason);
+  }
+  if (spec.status === 'cancelled') {
+    push(
+      'pending',
+      'cancelled',
+      timeline.cancelled,
+      spec.cancelledBy === 'provider' ? 'provider' : 'customer',
+      spec.cancelledBy === 'provider' ? ids.providerUserId : ids.customerId,
+      spec.cancellationReason,
+    );
+  }
+  return entries;
+}
+
+async function ensureDemoBooking(spec, { catalog, clientId, providerProfileId, providerUserId }) {
+  const serviceId = catalog.services[spec.serviceKey]?.id;
+  if (!serviceId) throw new Error(`Demo service "${spec.serviceKey}" not found`);
+  const service = catalog.serviceRows.find((row) => row.id === serviceId);
+  if (!service) throw new Error(`Demo service row "${spec.serviceKey}" not found`);
+
+  const selectedPackages = (spec.packageNamesFr ?? []).map((name) => {
+    const pkg = catalog.packages.find((row) => row.service_id === serviceId && row.name_fr === name);
+    if (!pkg) throw new Error(`Demo package "${name}" not found for "${spec.key}"`);
+    return pkg;
+  });
+  const selectedAddOns = (spec.addOnNamesFr ?? []).map((name) => {
+    const addOn = catalog.addOns.find((row) => row.service_id === serviceId && row.name_fr === name);
+    if (!addOn) throw new Error(`Demo add-on "${name}" not found for "${spec.key}"`);
+    return addOn;
+  });
+  const travelFee = catalog.locations
+    .filter((location) => location.service_id === serviceId && location.is_primary)
+    .reduce((sum, location) => sum + location.travel_fee_xof, 0);
+
+  const packagesPrice = selectedPackages.reduce((sum, pkg) => sum + pkg.price_xof, 0);
+  const addOnsPrice = selectedAddOns.reduce((sum, addOn) => sum + addOn.price_xof, 0);
+  const total = service.base_price_xof + packagesPrice + addOnsPrice + travelFee;
+  const packageDuration = selectedPackages.reduce(
+    (sum, pkg) => sum + (pkg.duration_minutes ?? 0),
+    0,
+  );
+  const durationMinutes =
+    packageDuration || service.estimated_duration_minutes || 60;
+
+  const start = new Date(spec.start);
+  const end = addMinutes(start, durationMinutes);
+  const timeline = {
+    created: new Date(spec.createdAt),
+    accepted: spec.acceptedAt ? new Date(spec.acceptedAt) : null,
+    confirmed: spec.confirmedAt ? new Date(spec.confirmedAt) : null,
+    actualStart:
+      spec.actualStartAt ??
+      (['in_progress', 'completed'].includes(spec.status) ? start : null),
+    actualEnd:
+      spec.actualEndAt ?? (spec.status === 'completed' ? end : null),
+    completed:
+      spec.completedAt ??
+      (spec.status === 'completed' ? addMinutes(end, 10) : null),
+    rejected: spec.rejectedAt ? new Date(spec.rejectedAt) : null,
+    cancelled: spec.cancelledAt ? new Date(spec.cancelledAt) : null,
+  };
+
+  const idempotencyKey = `demo:booking:${spec.key}`;
+  const { data: existing, error: existingError } = await supabase
+    .from('bookings')
+    .select('id, status')
+    .eq('idempotency_key', idempotencyKey)
+    .maybeSingle();
+  if (existingError) {
+    throw new Error(`lookup demo booking ${spec.key}: ${existingError.message}`);
+  }
+
+  const pricing = {
+    base: service.base_price_xof,
+    packages: packagesPrice,
+    addOns: addOnsPrice,
+    travel: travelFee,
+    total,
+    durationMinutes,
+  };
+
+  if (existing) {
+    // Keep active demo bookings relevant when the seed runs on a later day.
+    const activeStatuses = ['pending', 'accepted', 'confirmed', 'in_progress'];
+    if (existing.status === spec.status && activeStatuses.includes(spec.status)) {
+      const updates = {
+        scheduled_start_at: start.toISOString(),
+        scheduled_end_at: end.toISOString(),
+      };
+      if (spec.status === 'in_progress') {
+        updates.actual_start_at = start.toISOString();
+      }
+      if (spec.status === 'accepted' && spec.paymentExpiresAt) {
+        updates.payment_expires_at = new Date(spec.paymentExpiresAt).toISOString();
+      }
+      const { error: updateError } = await supabase
+        .from('bookings')
+        .update(updates)
+        .eq('id', existing.id);
+      if (updateError) {
+        throw new Error(`refresh demo booking ${spec.key}: ${updateError.message}`);
+      }
+    }
+    return { id: existing.id, serviceId, pricing, timeline, created: false };
+  }
+
+  const insertRow = {
+    service_id: serviceId,
+    customer_id: clientId,
+    provider_id: providerProfileId,
+    status: spec.status,
+    scheduled_start_at: start.toISOString(),
+    scheduled_end_at: end.toISOString(),
+    actual_start_at: timeline.actualStart?.toISOString() ?? null,
+    actual_end_at: timeline.actualEnd?.toISOString() ?? null,
+    address_snapshot: DEMO_ADDRESS_SNAPSHOT,
+    customer_notes: spec.customerNotes ?? null,
+    provider_notes: spec.providerNotes ?? null,
+    cancellation_reason: spec.cancellationReason ?? null,
+    cancelled_by:
+      spec.cancelledBy === 'customer'
+        ? clientId
+        : spec.cancelledBy === 'provider'
+          ? providerUserId
+          : null,
+    cancelled_at: timeline.cancelled?.toISOString() ?? null,
+    rejection_reason: spec.rejectionReason ?? null,
+    accepted_at: timeline.accepted?.toISOString() ?? null,
+    confirmed_at: timeline.confirmed?.toISOString() ?? null,
+    completed_at: timeline.completed?.toISOString() ?? null,
+    base_price_xof: pricing.base,
+    packages_price_xof: pricing.packages,
+    add_ons_price_xof: pricing.addOns,
+    travel_fee_xof: pricing.travel,
+    total_amount_xof: pricing.total,
+    payment_expires_at: spec.paymentExpiresAt
+      ? new Date(spec.paymentExpiresAt).toISOString()
+      : null,
+    idempotency_key: idempotencyKey,
+    created_at: timeline.created.toISOString(),
+  };
+
+  const createdBooking = assertOk(
+    await supabase.from('bookings').insert(insertRow).select('id').single(),
+    `insert demo booking ${spec.key}`,
+  );
+
+  const optionRows = [
+    ...selectedPackages.map((pkg) => ({
+      booking_id: createdBooking.id,
+      option_type: 'package',
+      option_id: pkg.id,
+      name_fr_snapshot: pkg.name_fr,
+      price_xof_snapshot: pkg.price_xof,
+      created_at: timeline.created.toISOString(),
+    })),
+    ...selectedAddOns.map((addOn) => ({
+      booking_id: createdBooking.id,
+      option_type: 'add_on',
+      option_id: addOn.id,
+      name_fr_snapshot: addOn.name_fr,
+      price_xof_snapshot: addOn.price_xof,
+      created_at: timeline.created.toISOString(),
+    })),
+  ];
+  if (optionRows.length > 0) {
+    assertOk(
+      await supabase.from('booking_selected_options').insert(optionRows),
+      `insert selected options ${spec.key}`,
+    );
+  }
+
+  const historyRows = buildStatusHistory(
+    spec,
+    { bookingId: createdBooking.id, customerId: clientId, providerUserId },
+    timeline,
+  );
+  if (historyRows.length > 0) {
+    assertOk(
+      await supabase.from('booking_status_history').insert(historyRows),
+      `insert status history ${spec.key}`,
+    );
+  }
+
+  return { id: createdBooking.id, serviceId, pricing, timeline, created: true };
+}
+
+async function ensureLedgerEntry(entry) {
+  const { data: existing, error } = await supabase
+    .from('financial_ledger')
+    .select('id')
+    .eq('idempotency_key', entry.idempotency_key)
+    .maybeSingle();
+  if (error) throw new Error(`lookup ledger ${entry.idempotency_key}: ${error.message}`);
+  if (existing) return existing.id;
+
+  const created = assertOk(
+    await supabase.from('financial_ledger').insert(entry).select('id').single(),
+    `insert ledger ${entry.idempotency_key}`,
+  );
+  return created.id;
+}
+
+async function ensureDemoPayment(spec, bookingCtx, { customerId, providerProfileId }) {
+  const paymentKey = `demo:payment:${spec.key}`;
+  const paidAt =
+    spec.payment.paidAt ?? bookingCtx.timeline.confirmed ?? bookingCtx.timeline.created;
+  const total = bookingCtx.pricing.total;
+  const commission = Math.round((total * DEMO_COMMISSION_BPS) / 10_000);
+  const providerAmount = total - commission;
+
+  let { data: payment, error } = await supabase
+    .from('payments')
+    .select('id, status, amount_xof, commission_amount_xof, provider_amount_xof, paid_at, created_at')
+    .eq('idempotency_key', paymentKey)
+    .maybeSingle();
+  if (error) throw new Error(`lookup demo payment ${spec.key}: ${error.message}`);
+
+  if (!payment) {
+    payment = assertOk(
+      await supabase
+        .from('payments')
+        .insert({
+          booking_id: bookingCtx.id,
+          customer_id: customerId,
+          provider_id: providerProfileId,
+          payment_provider: 'paydunya',
+          payment_method: spec.payment.method,
+          status: 'succeeded',
+          amount_xof: total,
+          currency: 'XOF',
+          commission_bps_snapshot: DEMO_COMMISSION_BPS,
+          commission_amount_xof: commission,
+          provider_amount_xof: providerAmount,
+          refunded_amount_xof: 0,
+          provider_reference: `DEMO-${spec.key.toUpperCase()}-REF`,
+          provider_transaction_id: `DEMO-TX-${spec.key.toUpperCase()}`,
+          paid_at: new Date(paidAt).toISOString(),
+          created_at: addMinutes(new Date(paidAt), -5).toISOString(),
+          idempotency_key: paymentKey,
+          metadata: { demo: true },
+        })
+        .select('id, status, amount_xof, commission_amount_xof, provider_amount_xof, paid_at, created_at')
+        .single(),
+      `insert demo payment ${spec.key}`,
+    );
+  }
+
+  const ledgerTime = payment.paid_at ?? new Date(paidAt).toISOString();
+  const base = {
+    booking_id: bookingCtx.id,
+    payment_id: payment.id,
+    provider_id: providerProfileId,
+    customer_id: customerId,
+  };
+
+  await ensureLedgerEntry({
+    ...base,
+    entry_type: 'payment_captured',
+    account: 'customer',
+    amount_xof: -payment.amount_xof,
+    idempotency_key: `capture:${payment.id}:customer`,
+    metadata: { commission_bps: DEMO_COMMISSION_BPS },
+    created_at: ledgerTime,
+  });
+  await ensureLedgerEntry({
+    ...base,
+    entry_type: 'commission_allocated',
+    account: 'platform',
+    amount_xof: payment.commission_amount_xof,
+    idempotency_key: `capture:${payment.id}:commission`,
+    created_at: ledgerTime,
+  });
+  await ensureLedgerEntry({
+    ...base,
+    entry_type: 'provider_payable',
+    account: 'provider',
+    amount_xof: payment.provider_amount_xof,
+    idempotency_key: `capture:${payment.id}:provider`,
+    created_at: ledgerTime,
+  });
+
+  return payment;
+}
+
+async function ensureDemoReview(spec, bookingCtx, { customerId, providerProfileId }) {
+  const { data: existing, error } = await supabase
+    .from('reviews')
+    .select('id')
+    .eq('booking_id', bookingCtx.id)
+    .maybeSingle();
+  if (error) throw new Error(`lookup demo review ${spec.key}: ${error.message}`);
+  if (existing) return existing.id;
+
+  const createdAt = spec.review.createdAt
+    ? new Date(spec.review.createdAt)
+    : addDays(bookingCtx.timeline.completed ?? new Date(), 1);
+
+  const created = assertOk(
+    await supabase
+      .from('reviews')
+      .insert({
+        booking_id: bookingCtx.id,
+        customer_id: customerId,
+        provider_id: providerProfileId,
+        service_id: bookingCtx.serviceId,
+        rating: spec.review.rating,
+        title_fr: spec.review.titleFr ?? null,
+        comment_fr: spec.review.commentFr ?? null,
+        provider_response: spec.review.response ?? null,
+        responded_at: spec.review.respondedAt
+          ? new Date(spec.review.respondedAt).toISOString()
+          : null,
+        is_public: true,
+        created_at: createdAt.toISOString(),
+      })
+      .select('id')
+      .single(),
+    `insert demo review ${spec.key}`,
+  );
+  return created.id;
+}
+
+async function ensureDemoPayouts({
+  now,
+  providerProfileId,
+  providerUserId,
+  paymentsByBookingKey,
+}) {
+  const payoutSpecs = [
+    {
+      key: 'paid-settled',
+      amountXof: 20000,
+      status: 'paid',
+      requestedAt: atLocalTime(addDays(now, -15), 10, 0),
+      initiatedAt: atLocalTime(addDays(now, -15), 10, 5),
+      settledAt: atLocalTime(addDays(now, -14), 9, 30),
+      providerReference: 'WAVE-DEMO-PAYOUT-001',
+      items: [{ bookingKey: 'menage-termine-1', amountXof: 20000 }],
+    },
+    {
+      key: 'processing',
+      amountXof: 10000,
+      status: 'processing',
+      requestedAt: atLocalTime(addDays(now, -2), 11, 0),
+      initiatedAt: atLocalTime(addDays(now, -2), 11, 10),
+      providerReference: 'WAVE-DEMO-PAYOUT-002',
+      items: [
+        { bookingKey: 'menage-termine-1', amountXof: 2950 },
+        { bookingKey: 'repassage-termine', amountXof: 7050 },
+      ],
+    },
+    {
+      key: 'failed',
+      amountXof: 6000,
+      status: 'failed',
+      requestedAt: atLocalTime(addDays(now, -4), 16, 0),
+      failureReason: 'Échec temporaire du transfert Wave. Le montant reste disponible.',
+      items: [{ bookingKey: 'menage-termine-2', amountXof: 6000 }],
+    },
+  ];
+
+  for (const spec of payoutSpecs) {
+    const metadataKey = `demo:payout:${spec.key}`;
+    let { data: payout, error } = await supabase
+      .from('payouts')
+      .select('id, status, amount_xof, settled_at')
+      .contains('metadata', { idempotency_key: metadataKey })
+      .maybeSingle();
+    if (error) throw new Error(`lookup demo payout ${spec.key}: ${error.message}`);
+
+    if (!payout) {
+      payout = assertOk(
+        await supabase
+          .from('payouts')
+          .insert({
+            provider_id: providerProfileId,
+            amount_xof: spec.amountXof,
+            currency: 'XOF',
+            status: spec.status,
+            payment_provider: 'paydunya',
+            provider_reference: spec.providerReference ?? null,
+            failure_reason: spec.failureReason ?? null,
+            requested_by: providerUserId,
+            requested_at: spec.requestedAt.toISOString(),
+            initiated_at: spec.initiatedAt?.toISOString() ?? null,
+            settled_at: spec.settledAt?.toISOString() ?? null,
+            metadata: { idempotency_key: metadataKey, demo: true },
+            created_at: spec.requestedAt.toISOString(),
+          })
+          .select('id, status, amount_xof, settled_at')
+          .single(),
+        `insert demo payout ${spec.key}`,
+      );
+    }
+
+    const { data: existingItems, error: itemsError } = await supabase
+      .from('payout_items')
+      .select('id')
+      .eq('payout_id', payout.id)
+      .limit(1);
+    if (itemsError) {
+      throw new Error(`lookup demo payout items ${spec.key}: ${itemsError.message}`);
+    }
+
+    if (!existingItems || existingItems.length === 0) {
+      const itemRows = spec.items.map((item) => {
+        const payment = paymentsByBookingKey.get(item.bookingKey);
+        if (!payment) {
+          throw new Error(`Demo payout ${spec.key} references missing payment ${item.bookingKey}`);
+        }
+        return {
+          payout_id: payout.id,
+          payment_id: payment.id,
+          provider_amount_xof: item.amountXof,
+          created_at: spec.requestedAt.toISOString(),
+        };
+      });
+      assertOk(
+        await supabase.from('payout_items').insert(itemRows),
+        `insert demo payout items ${spec.key}`,
+      );
+    }
+
+    if (spec.status === 'paid') {
+      await ensureLedgerEntry({
+        entry_type: 'payout_settled',
+        account: 'provider',
+        amount_xof: -spec.amountXof,
+        payout_id: payout.id,
+        provider_id: providerProfileId,
+        idempotency_key: `payout:${payout.id}:settled`,
+        metadata: spec.providerReference
+          ? { provider_reference: spec.providerReference }
+          : {},
+        created_at: (spec.settledAt ?? spec.requestedAt).toISOString(),
+      });
+    }
   }
 }
 
+async function ensureDemoData({ clientUser, providerUser, providerProfile, services }) {
+  const now = new Date();
+  const catalog = await loadDemoCatalog(services);
+  const specs = buildDemoBookingSpecs(now);
+
+  const bookingContexts = new Map();
+  for (const spec of specs) {
+    const context = await ensureDemoBooking(spec, {
+      catalog,
+      clientId: clientUser.id,
+      providerProfileId: providerProfile.id,
+      providerUserId: providerUser.id,
+    });
+    bookingContexts.set(spec.key, context);
+  }
+
+  const paymentsByBookingKey = new Map();
+  for (const spec of specs) {
+    if (!spec.payment) continue;
+    const payment = await ensureDemoPayment(spec, bookingContexts.get(spec.key), {
+      customerId: clientUser.id,
+      providerProfileId: providerProfile.id,
+    });
+    paymentsByBookingKey.set(spec.key, payment);
+  }
+
+  for (const spec of specs) {
+    if (!spec.review) continue;
+    await ensureDemoReview(spec, bookingContexts.get(spec.key), {
+      customerId: clientUser.id,
+      providerProfileId: providerProfile.id,
+    });
+  }
+
+  await ensureDemoPayouts({
+    now,
+    providerProfileId: providerProfile.id,
+    providerUserId: providerUser.id,
+    paymentsByBookingKey,
+  });
+
+  // Keep the denormalised completed-bookings counter in sync.
+  const { count: completedCount } = await supabase
+    .from('bookings')
+    .select('id', { count: 'exact', head: true })
+    .eq('provider_id', providerProfile.id)
+    .eq('status', 'completed');
+  assertOk(
+    await supabase
+      .from('provider_profiles')
+      .update({ total_completed_bookings: completedCount ?? 0 })
+      .eq('id', providerProfile.id),
+    'update provider completed bookings counter',
+  );
+
+  const balanceResult = await supabase.rpc('get_provider_balance', {
+    p_provider_id: providerProfile.id,
+  });
+  const balance = Array.isArray(balanceResult.data)
+    ? balanceResult.data[0]
+    : balanceResult.data;
+
+  return {
+    bookingCount: specs.length,
+    paymentCount: paymentsByBookingKey.size,
+    reviewCount: specs.filter((spec) => spec.review).length,
+    balance,
+  };
+}
+
 async function main() {
-  console.log(`Seeding Natch test accounts against ${SUPABASE_URL}`);
+  console.log(`Seeding Natch demo dataset against ${SUPABASE_URL}`);
   const authUsers = {};
 
   for (const account of ACCOUNTS) {
@@ -443,13 +1338,34 @@ async function main() {
   }
 
   await ensureClientAddress(authUsers.client);
-  await ensureProviderProfile(authUsers.provider, authUsers.admin.id);
+  const { profile: providerProfile, services } = await ensureProviderProfile(
+    authUsers.provider,
+    authUsers.admin.id,
+  );
+  const demo = await ensureDemoData({
+    clientUser: authUsers.client,
+    providerUser: authUsers.provider,
+    providerProfile,
+    services,
+  });
 
   console.log('\nTest credentials (development only):');
   for (const account of ACCOUNTS) {
     console.log(`  ${account.key.padEnd(8)} ${account.email} / ${PASSWORD}`);
   }
-  console.log('\nSample services were approved for the provider account.');
+  console.log(
+    `\nDemo data ready: ${Object.keys(services).length} services with images, ` +
+      `${demo.bookingCount} bookings, ${demo.paymentCount} succeeded payments, ` +
+      `${demo.reviewCount} reviews, 3 payout records.`,
+  );
+  if (demo.balance) {
+    console.log(
+      `Provider balance: available ${demo.balance.available_xof.toLocaleString('fr-FR')} FCFA ` +
+        `(total ${demo.balance.total_earnings_xof.toLocaleString('fr-FR')}, ` +
+        `paid out ${demo.balance.paid_out_xof.toLocaleString('fr-FR')}, ` +
+        `pending ${demo.balance.pending_payout_xof.toLocaleString('fr-FR')})`,
+    );
+  }
 }
 
 main().catch((error) => {
