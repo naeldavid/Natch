@@ -60,20 +60,9 @@ struct ProfileView: View {
                 }
             }
 
-            if container.isProvider {
-                Section {
-                    Button {
-                        router.providerMode = true
-                    } label: {
-                        Label("Espace prestataire", systemImage: "briefcase")
-                            .foregroundColor(.brand)
-                    }
-                }
-            } else {
-                Section {
-                    NavigationLink(value: CustomerRoute.becomeProvider) {
-                        Label("Devenir prestataire", systemImage: "briefcase")
-                    }
+            Section {
+                NavigationLink(value: CustomerRoute.becomeProvider) {
+                    Label("Devenir prestataire", systemImage: "briefcase")
                 }
             }
 

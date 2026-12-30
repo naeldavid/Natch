@@ -1,8 +1,9 @@
 import SwiftUI
 
-/// Provider experience: 5 tabs. Shown when the user is a provider and has
-/// switched to provider mode (RootView decides). The backend remains the
-/// authority — provider endpoints reject non-provider users regardless of UI.
+/// Provider experience: 5 tabs. Shown when the authenticated account has a
+/// provider profile (`isProvider`), as decided by RootView. The backend
+/// remains the authority — provider endpoints reject non-provider users
+/// regardless of UI.
 struct ProviderTabView: View {
     @EnvironmentObject private var container: ServiceContainer
     @EnvironmentObject private var router: AppRouter
@@ -144,17 +145,11 @@ struct ProviderProfileTabContent: View {
             }
 
             Section {
-                Button {
-                    router.providerMode = false
-                    router.popProviderToRoot()
-                } label: {
-                    Label("Espace client", systemImage: "arrow.left.circle")
-                        .foregroundColor(.brand)
-                }
                 Button(role: .destructive) {
                     Task {
                         await container.signOut()
-                        router.providerMode = false
+                        router.popProviderToRoot()
+                        router.providerSelectedTab = .dashboard
                     }
                 } label: {
                     Label("Se déconnecter", systemImage: "arrow.right.square")

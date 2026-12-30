@@ -381,6 +381,119 @@ struct VerificationDocumentMutationResponse: Decodable, Sendable { let document:
 struct PaymentAccountMutationResponse: Decodable, Sendable { let account: ProviderPaymentAccount }
 struct UnavailableDateMutationResponse: Decodable, Sendable { let date: UnavailableDate }
 
+// MARK: - Admin
+
+/// Admin-only endpoints (`/admin/*`). The backend enforces the admin role on
+/// every request; these wrappers never widen access client-side.
+struct AdminRepository {
+    let api: APIClient
+
+    func overview() async throws -> AdminOverview {
+        try await api.send(APIRequest("admin/overview"), as: AdminOverview.self)
+    }
+
+    // Users
+    func users(
+        role: String? = nil,
+        status: String? = nil,
+        query: String? = nil,
+        cursor: String? = nil,
+        limit: Int? = nil
+    ) async throws -> Page<AdminUserRow> {
+        let items = Q.all([
+            Q.item("role", role),
+            Q.item("status", status),
+            Q.item("query", query),
+            Q.item("cursor", cursor),
+            Q.item("limit", limit),
+        ])
+        return try await api.sendPage(APIRequest("admin/users", query: items), as: AdminUserRow.self)
+    }
+
+    func suspendUser(id: String, reason: String) async throws {
+        struct Body: Encodable { let reason: String }
+        try await api.sendVoid(APIRequest("admin/users/\(id)/suspend", .post, body: Body(reason: reason)))
+    }
+
+    func reactivateUser(id: String) async throws {
+        try await api.sendVoid(APIRequest("admin/users/\(id)/reactivate", .post))
+    }
+
+    // Service moderation
+    func services(
+        status: String? = nil,
+        cursor: String? = nil,
+        limit: Int? = nil
+    ) async throws -> Page<AdminModerationService> {
+        let items = Q.all([
+            Q.item("status", status),
+            Q.item("cursor", cursor),
+            Q.item("limit", limit),
+        ])
+        return try await api.sendPage(APIRequest("admin/services", query: items), as: AdminModerationService.self)
+    }
+
+    func moderateService(id: String, decision: AdminModerationDecision, note: String?) async throws {
+        struct Body: Encodable {
+            let decision: String
+            let note: String?
+        }
+        try await api.sendVoid(
+            APIRequest("admin/services/\(id)/moderate", .post, body: Body(decision: decision.rawValue, note: note))
+        )
+    }
+
+    // Provider verification
+    func providers(
+        status: String? = nil,
+        query: String? = nil,
+        cursor: String? = nil,
+        limit: Int? = nil
+    ) async throws -> Page<AdminProviderRow> {
+        let items = Q.all([
+            Q.item("status", status),
+            Q.item("query", query),
+            Q.item("cursor", cursor),
+            Q.item("limit", limit),
+        ])
+        return try await api.sendPage(APIRequest("admin/providers", query: items), as: AdminProviderRow.self)
+    }
+
+    func decideProviderVerification(
+        id: String,
+        decision: AdminVerificationDecision,
+        reason: String?
+    ) async throws {
+        struct Body: Encodable {
+            let decision: String
+            let reason: String?
+        }
+        try await api.sendVoid(
+            APIRequest(
+                "admin/providers/\(id)/verification",
+                .post,
+                body: Body(decision: decision.rawValue, reason: reason)
+            )
+        )
+    }
+
+    // Bookings oversight
+    func bookings(
+        status: String? = nil,
+        query: String? = nil,
+        cursor: String? = nil,
+        limit: Int? = nil
+    ) async throws -> Page<AdminBookingRow> {
+        let items = Q.all([
+            Q.item("status", status),
+            Q.item("query", query),
+            Q.item("cursor", cursor),
+            Q.item("limit", limit),
+        ])
+        return try await api.sendPage(APIRequest("admin/bookings", query: items), as: AdminBookingRow.self)
+    }
+}
+
 // MARK: - Reviews
 
 struct ReviewRepository {

@@ -10,6 +10,10 @@ enum ProviderTab: Int, Hashable, CaseIterable {
     case dashboard, services, bookings, earnings, profile
 }
 
+enum AdminTab: Int, Hashable, CaseIterable {
+    case dashboard, users, moderation, bookings, profile
+}
+
 // MARK: - Drill-down routes
 
 enum CustomerRoute: Hashable {
@@ -71,8 +75,8 @@ enum AppFullScreen: Identifiable, Hashable {
 
 // MARK: - Router (Coordinator)
 
-/// Central navigation coordinator. Owns per-tab navigation paths, the
-/// customer/provider mode switch, and modal presentation state.
+/// Central navigation coordinator. Owns per-tab navigation paths for the
+/// customer, provider and admin experiences, and modal presentation state.
 @MainActor
 final class AppRouter: ObservableObject {
     // Customer
@@ -84,13 +88,15 @@ final class AppRouter: ObservableObject {
     @Published var profilePath = NavigationPath()
 
     // Provider
-    @Published var providerMode = false
     @Published var providerSelectedTab: ProviderTab = .dashboard
     @Published var providerDashboardPath = NavigationPath()
     @Published var providerServicesPath = NavigationPath()
     @Published var providerBookingsPath = NavigationPath()
     @Published var providerEarningsPath = NavigationPath()
     @Published var providerProfilePath = NavigationPath()
+
+    // Admin
+    @Published var adminSelectedTab: AdminTab = .dashboard
 
     // Modals
     @Published var sheet: AppSheet?

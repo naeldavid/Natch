@@ -16,21 +16,51 @@ struct NatchApp: App {
     }
 }
 
+/// Top-level destination resolved from the session state and the account's
+/// server-authoritative role/provider status.
+enum RootExperience: Equatable {
+    case splash
+    case auth
+    case admin
+    case provider
+    case customer
+
+    static func resolve(isCheckingSession: Bool, user: User?) -> RootExperience {
+        if isCheckingSession { return .splash }
+        guard let user else { return .auth }
+        if user.role == .admin { return .admin }
+        if user.isProvider { return .provider }
+        return .customer
+    }
+}
+
 /// Root: decides between splash, onboarding/auth, and the authenticated
-/// customer or provider experience based on session state.
+/// experience for the account's role. The backend is the sole authority for
+/// roles: admins land on the admin dashboard, providers on their workspace,
+/// and customers on the marketplace experience.
 struct RootView: View {
     @EnvironmentObject private var container: ServiceContainer
     @EnvironmentObject private var router: AppRouter
 
+    private var experience: RootExperience {
+        RootExperience.resolve(
+            isCheckingSession: container.isCheckingSession,
+            user: container.currentUser
+        )
+    }
+
     var body: some View {
         Group {
-            if container.isCheckingSession {
+            switch experience {
+            case .splash:
                 SplashView()
-            } else if container.currentUser == nil {
+            case .auth:
                 AuthFlowView(container: container)
-            } else if router.providerMode && container.isProvider {
+            case .admin:
+                AdminTabView()
+            case .provider:
                 ProviderTabView()
-            } else {
+            case .customer:
                 MainTabView()
             }
         }

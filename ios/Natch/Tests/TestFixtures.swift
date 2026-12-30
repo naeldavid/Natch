@@ -378,6 +378,108 @@ enum Fixtures {
     }
     """#
 
+    // MARK: - Admin
+
+    static let adminUserJSON = #"""
+    {
+      "id": "user-admin",
+      "email": "admin@natch.sn",
+      "role": "admin",
+      "email_verified": true,
+      "phone_verified": true,
+      "first_name": "Admin",
+      "last_name": "Natch",
+      "avatar_url": null,
+      "phone": "+221338000000",
+      "is_provider": false
+    }
+    """#
+
+    static let adminOverviewJSON = #"""
+    {
+      "users": { "customers": 12, "providers": 4, "verified_providers": 3, "pending_verifications": 1 },
+      "catalog": { "services": 8, "pending_review": 2 },
+      "bookings": { "total": 20, "completed": 15, "cancelled": 2, "disputed": 1 },
+      "financial": {
+        "transaction_volume_xof": 450000,
+        "commission_revenue_xof": 45000,
+        "provider_proceeds_xof": 405000,
+        "pending_payouts_xof": 50000,
+        "pending_payouts_count": 1
+      },
+      "disputes": { "open": 1 }
+    }
+    """#
+
+    static let adminUserRowJSON = #"""
+    {
+      "id": "user-9",
+      "email": "client@natch.sn",
+      "role": "customer",
+      "is_active": true,
+      "suspended_at": null,
+      "suspended_reason": null,
+      "deleted_at": null,
+      "created_at": "2026-01-10T10:00:00.000Z",
+      "last_login_at": "2026-01-15T12:00:00.000Z",
+      "first_name": "Awa",
+      "last_name": "Diop",
+      "avatar_url": null
+    }
+    """#
+
+    static let adminServiceJSON = #"""
+    {
+      "id": "svc-9",
+      "title_fr": "Ménage complet à domicile",
+      "description_fr": "Grand nettoyage complet de votre maison, produits inclus.",
+      "base_price_xof": 15000,
+      "moderation_status": "pending_review",
+      "moderation_note": null,
+      "submitted_at": "2026-01-14T09:00:00.000Z",
+      "created_at": "2026-01-13T09:00:00.000Z",
+      "provider": {
+        "id": "prov-9",
+        "business_name": "Natch Services Dakar",
+        "verification_status": "verified"
+      },
+      "category": { "id": "cat-1", "name_fr": "Ménage à domicile" }
+    }
+    """#
+
+    static let adminProviderJSON = #"""
+    {
+      "id": "prov-9",
+      "business_name": "Natch Services Dakar",
+      "city": "Dakar",
+      "verification_status": "pending_verification",
+      "rejection_reason": null,
+      "average_rating": 4.8,
+      "total_reviews": 12,
+      "total_completed_bookings": 30,
+      "is_available": true,
+      "submitted_at": "2026-01-14T09:00:00.000Z",
+      "created_at": "2026-01-01T09:00:00.000Z",
+      "email": "prestataire@natch.sn",
+      "first_name": "Moussa",
+      "last_name": "Ndiaye"
+    }
+    """#
+
+    static let adminBookingJSON = #"""
+    {
+      "id": "bk-9",
+      "booking_number": "NCH-2026-0009",
+      "status": "pending",
+      "scheduled_start_at": "2026-02-01T14:00:00.000Z",
+      "total_amount_xof": 28000,
+      "created_at": "2026-01-20T09:00:00.000Z",
+      "customer_email": "client@natch.sn",
+      "customer_name": "Awa Diop",
+      "provider_business_name": "Natch Services Dakar"
+    }
+    """#
+
     /// Builds an unsigned JWT-shaped token with a real `exp` claim so the
     /// client's proactive-expiry check can be exercised in tests.
     static func makeJWT(expiry: Date = Date().addingTimeInterval(3600), subject: String = "user-1") -> String {

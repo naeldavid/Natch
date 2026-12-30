@@ -24,6 +24,7 @@ final class ServiceContainer: ObservableObject {
     let bookings: BookingRepository
     let payments: PaymentRepository
     let providers: ProviderRepository
+    let admin: AdminRepository
     let reviews: ReviewRepository
     let messaging: MessagingRepository
     let notifications: NotificationRepository
@@ -47,6 +48,7 @@ final class ServiceContainer: ObservableObject {
         self.bookings = BookingRepository(api: api)
         self.payments = PaymentRepository(api: api)
         self.providers = ProviderRepository(api: api)
+        self.admin = AdminRepository(api: api)
         self.reviews = ReviewRepository(api: api)
         self.messaging = MessagingRepository(api: api)
         self.notifications = NotificationRepository(api: api)
@@ -110,5 +112,6 @@ final class ServiceContainer: ObservableObject {
 
     var isAuthenticated: Bool { currentUser != nil }
     var isProvider: Bool { currentUser?.isProvider ?? false }
+    var isAdmin: Bool { currentUser?.role == .admin }
     var isPaymentsEnabled: Bool { publicConfig.paymentsEnabled ?? false }
 }

@@ -315,7 +315,6 @@ struct EditProviderProfileView: View {
 
 struct BecomeProviderView: View {
     @EnvironmentObject private var container: ServiceContainer
-    @EnvironmentObject private var router: AppRouter
     @Environment(\.dismiss) private var dismiss
 
     @State private var businessName = ""
@@ -399,7 +398,6 @@ struct BecomeProviderView: View {
                 )
             )
             await container.refreshCurrentUser()
-            router.providerMode = true
             dismiss()
         } catch {
             self.error = error as? APIError ?? .network(error)

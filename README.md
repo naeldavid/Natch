@@ -47,17 +47,19 @@ This repository is a large, multi-surface product. Status is reported honestly p
 | **Database** (migrations, RLS, ledger, booking RPCs) | ✅ Complete & verified — 26 RLS tests + 18 RPC tests pass against real PostgreSQL |
 | **Backend API** (all modules, payments, commissions, ledger) | ✅ Complete & tested — 70 unit/integration tests; typecheck, lint, build clean |
 | **Admin dashboard** (all admin workflows) | ✅ Complete & tested — 22 tests; typecheck, lint, build clean |
-| **iOS application** (customer + provider flows, design system, tests) | ✅ Builds, tests & launches — XcodeGen project compiles cleanly, 69 unit tests pass, verified on iPhone 17 Simulator (iOS 27.2) |
+| **iOS application** (customer + provider + admin flows, design system, tests) | ✅ Builds, tests & launches — XcodeGen project compiles cleanly, 84 unit tests pass, verified on iPhone 17 Simulator (iOS 27.2) |
 
 ### iOS application status
 
 The iOS app is a real SwiftUI application targeting **iOS 18+** (`sn.natch.ios`, French-only, light + dark mode, Dynamic Type and VoiceOver):
 
 - **Architecture**: MVVM with view models (`@MainActor ObservableObject`) and a central coordinator (`AppRouter`). `ServiceContainer` is the composition root; repositories wrap the REST API; `APIClient` handles envelope decoding, bearer tokens, single-flight refresh, idempotency keys and French error normalisation.
+- **Role-based entry**: after login or session restore, `RootView` resolves the destination from the server-authoritative account (`RootExperience.resolve`): `admin` accounts land on the admin dashboard, accounts with a provider profile (`isProvider`) land directly on the provider workspace, and customers land on the marketplace experience. No manual mode switch is needed.
 - **Customer experience**: onboarding/auth (email + Apple Sign-In), home, explore/search, service detail, booking flow (slots, packages, add-ons, address), bookings list/detail with lifecycle actions, honest payment states (hosted checkout + polling, never simulated success), reviews, messaging, notifications, favorites, profile/settings.
 - **Provider experience**: dashboard, services CRUD + moderation submission, bookings management, availability, earnings/payouts, verification documents, payment account, reviews.
+- **Admin experience** (iOS): overview dashboard (`GET /admin/overview` — users, catalog, bookings, finances, disputes), user directory with role filters/search, suspend (with reason) and reactivate, moderation of services (`pending_review` queue, approve/reject/suspend) and provider verifications, bookings oversight with status filters/search, and admin profile/sign-out. All actions are authorized and audit-logged server-side; the iOS UI never grants privileges.
 - **Models** mirror the backend DTOs exactly (booking lifecycle `pending → accepted → confirmed → in_progress → completed` + `rejected/cancelled/refunded/disputed`, integer XOF, commission snapshot). No Stripe remnants and no third-party iOS SDKs.
-- **Tests**: 69 unit tests (`APIClientTests`, `ViewModelTests`, `ModelDecodingTests`, `FormattingTests`) covering transport, auth refresh, envelopes, view models, booking idempotency, payment unavailable states, decoding and XOF/date/phone formatting. All pass on the iOS Simulator.
+- **Tests**: 84 unit tests (`APIClientTests`, `ViewModelTests`, `ModelDecodingTests`, `FormattingTests`, `RootExperienceTests`) covering transport, auth refresh, envelopes, role-based routing, admin view models and mutations, booking idempotency, payment unavailable states, decoding and XOF/date/phone formatting. All pass on the iOS Simulator.
 - **Privacy**: `PrivacyInfo.xcprivacy` declares UserDefaults required-reason access and collected data categories; no tracking.
 
 External dependencies still pending (by design): PayDunya merchant verification, global commission configuration, APNs/email delivery, App Store review assets — tracked in [`docs/ROADMAP.md`](docs/ROADMAP.md).
@@ -125,6 +127,8 @@ xcodegen generate           # regenerate Natch.xcodeproj from project.yml
 open Natch.xcodeproj        # build & run on an iOS 18+ Simulator
 ```
 Debug builds target the local backend (`http://localhost:3000/api/v1`, see `Config/Debug.xcconfig`). Release builds target `https://api.natch.sn/api/v1` — set the `API_BASE_URL` build setting (or `Info.plist` value) to your deployed API host before archiving.
+
+With the local stack running (`cd backend && npm run dev:local`), sign in with the test accounts above to see each role's entry point: `admin@natch.sn` → admin dashboard (Tableau, Utilisateurs, Modération, Réservations, Profil), `prestataire@natch.sn` → provider workspace, `client@natch.sn` → customer marketplace.
 
 Build and test from the command line:
 ```bash

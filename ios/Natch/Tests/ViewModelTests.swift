@@ -309,5 +309,76 @@ final class ViewModelTests: XCTestCase {
         await viewModel.requestPayout()
         XCTAssertNil(viewModel.payoutResult)
     }
+
+    // MARK: - Admin
+
+    func testAdminDashboardLoadsOverview() async {
+        MockURLProtocol.handler = { request in
+            XCTAssertEqual(request.url?.path, "/api/v1/admin/overview")
+            return (MockURLProtocol.response(request), Fixtures.dataEnvelope(Fixtures.adminOverviewJSON))
+        }
+        let viewModel = AdminDashboardViewModel(container: container)
+        await viewModel.load()
+
+        XCTAssertNil(viewModel.error)
+        XCTAssertEqual(viewModel.overview?.users.customers, 12)
+        XCTAssertEqual(viewModel.overview?.catalog.pendingReview, 2)
+        XCTAssertEqual(viewModel.overview?.financial.pendingPayoutsXof, 50000)
+    }
+
+    func testAdminUsersLoadFiltersAndSuspendSendsReason() async throws {
+        var suspendBody: [String: Any]?
+        MockURLProtocol.handler = { request in
+            if request.url?.path == "/api/v1/admin/users/user-9/suspend",
+               request.httpMethod == "POST" {
+                suspendBody = MockURLProtocol.bodyData(from: request)
+                    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                return (MockURLProtocol.response(request, status: 204), Data())
+            }
+            let query = request.url?.query ?? ""
+            if query.contains("role=customer"), query.contains("query=client") {
+                return (MockURLProtocol.response(request), Fixtures.pageEnvelope("[" + Fixtures.adminUserRowJSON + "]"))
+            }
+            return (MockURLProtocol.response(request), Fixtures.pageEnvelope("[]"))
+        }
+
+        let viewModel = AdminUsersViewModel(container: container)
+        viewModel.roleFilter = .customer
+        viewModel.searchText = "client"
+        await viewModel.load()
+        XCTAssertEqual(viewModel.users.count, 1)
+        XCTAssertNil(viewModel.error)
+
+        let user = try XCTUnwrap(viewModel.users.first)
+        try await viewModel.suspend(user, reason: "Signalements répétés")
+
+        XCTAssertEqual(suspendBody?["reason"] as? String, "Signalements répétés")
+    }
+
+    func testAdminServiceModerationSendsDecisionAndNote() async throws {
+        var moderateBody: [String: Any]?
+        MockURLProtocol.handler = { request in
+            if request.url?.path == "/api/v1/admin/services/svc-9/moderate",
+               request.httpMethod == "POST" {
+                moderateBody = MockURLProtocol.bodyData(from: request)
+                    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                return (MockURLProtocol.response(request, status: 204), Data())
+            }
+            let query = request.url?.query ?? ""
+            if query.contains("status=pending_review") {
+                return (MockURLProtocol.response(request), Fixtures.pageEnvelope("[" + Fixtures.adminServiceJSON + "]"))
+            }
+            return (MockURLProtocol.response(request), Fixtures.pageEnvelope("[]"))
+        }
+
+        let viewModel = AdminServicesModerationViewModel(container: container)
+        await viewModel.load()
+        let service = try XCTUnwrap(viewModel.services.first)
+
+        try await viewModel.moderate(service, decision: .rejected, note: "Photos manquantes")
+
+        XCTAssertEqual(moderateBody?["decision"] as? String, "rejected")
+        XCTAssertEqual(moderateBody?["note"] as? String, "Photos manquantes")
+    }
 }
 

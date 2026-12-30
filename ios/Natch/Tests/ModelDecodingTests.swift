@@ -433,4 +433,71 @@ final class ModelDecodingTests: XCTestCase {
         XCTAssertEqual(date.endDate, "2026-03-05")
         XCTAssertEqual(date.reason, "Congés")
     }
+
+    // MARK: - Admin
+
+    func testDecodesAdminUserRole() throws {
+        let user = try decoder.decode(User.self, from: Data(Fixtures.adminUserJSON.utf8))
+        XCTAssertEqual(user.role, .admin)
+        XCTAssertEqual(user.displayName, "Admin Natch")
+        XCTAssertFalse(user.isProvider)
+    }
+
+    func testDecodesAdminOverview() throws {
+        let overview = try decoder.decode(AdminOverview.self, from: Data(Fixtures.adminOverviewJSON.utf8))
+        XCTAssertEqual(overview.users.customers, 12)
+        XCTAssertEqual(overview.users.verifiedProviders, 3)
+        XCTAssertEqual(overview.users.pendingVerifications, 1)
+        XCTAssertEqual(overview.catalog.pendingReview, 2)
+        XCTAssertEqual(overview.bookings.completed, 15)
+        XCTAssertEqual(overview.financial.transactionVolumeXof, 450000)
+        XCTAssertEqual(overview.financial.pendingPayoutsCount, 1)
+        XCTAssertEqual(overview.disputes.open, 1)
+    }
+
+    func testDecodesAdminUserRow() throws {
+        let row = try decoder.decode(AdminUserRow.self, from: Data(Fixtures.adminUserRowJSON.utf8))
+        XCTAssertEqual(row.email, "client@natch.sn")
+        XCTAssertEqual(row.displayName, "Awa Diop")
+        XCTAssertEqual(row.initials, "AD")
+        XCTAssertEqual(row.roleDisplayName, "Client")
+        XCTAssertTrue(row.isActive)
+        XCTAssertNil(row.suspendedAt)
+    }
+
+    func testDecodesAdminModerationService() throws {
+        let service = try decoder.decode(AdminModerationService.self, from: Data(Fixtures.adminServiceJSON.utf8))
+        XCTAssertEqual(service.titleFr, "Ménage complet à domicile")
+        XCTAssertEqual(service.moderationStatus, .pendingReview)
+        XCTAssertEqual(service.provider?.businessName, "Natch Services Dakar")
+        XCTAssertEqual(service.category?.nameFr, "Ménage à domicile")
+        XCTAssertEqual(service.basePriceXof, 15000)
+        XCTAssertNotNil(service.submittedAt)
+    }
+
+    func testFlexibleDateParsesPostgrestMicrosecondsWithOffset() throws {
+        // PostgREST emits timestamptz with 6 fractional digits and a numeric
+        // UTC offset (e.g. `+03:00` for Dakar); make sure live payloads decode.
+        let date = try XCTUnwrap(FlexibleDate.date(from: "2026-12-30T15:49:16.972312+03:00"))
+        let utc = ISO8601DateFormatter()
+        utc.formatOptions = [.withInternetDateTime]
+        let reference = try XCTUnwrap(utc.date(from: "2026-12-30T12:49:16Z"))
+        // ISO8601DateFormatter keeps millisecond precision.
+        XCTAssertEqual(date.timeIntervalSince1970, reference.timeIntervalSince1970 + 0.972, accuracy: 0.001)
+    }
+
+    func testDecodesAdminProviderAndBookingRows() throws {
+        let provider = try decoder.decode(AdminProviderRow.self, from: Data(Fixtures.adminProviderJSON.utf8))
+        XCTAssertEqual(provider.businessName, "Natch Services Dakar")
+        XCTAssertEqual(provider.verificationStatus, .pendingVerification)
+        XCTAssertEqual(provider.contactName, "Moussa Ndiaye")
+        XCTAssertEqual(provider.totalCompletedBookings, 30)
+
+        let booking = try decoder.decode(AdminBookingRow.self, from: Data(Fixtures.adminBookingJSON.utf8))
+        XCTAssertEqual(booking.bookingNumber, "NCH-2026-0009")
+        XCTAssertEqual(booking.status, .pending)
+        XCTAssertEqual(booking.customerDisplay, "Awa Diop")
+        XCTAssertEqual(booking.providerBusinessName, "Natch Services Dakar")
+        XCTAssertEqual(booking.totalAmountXof, 28000)
+    }
 }
