@@ -6,6 +6,7 @@
   "main": "dist/index.js",
   "scripts": {
     "dev": "tsx watch src/index.ts",
+    "dev:local": "node scripts/dev-local.mjs",
     "build": "tsc -p tsconfig.build.json",
     "start": "node dist/index.js",
     "lint": "eslint src",
@@ -17,7 +18,8 @@
     "test:db": "./supabase/tests/run_all_tests.sh",
     "db:reset": "supabase db reset",
     "db:push": "supabase db push",
-    "db:migrate": "supabase migration new"
+    "db:migrate": "supabase migration new",
+    "seed:test-users": "node scripts/seed-test-users.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.45.0",

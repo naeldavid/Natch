@@ -54,3 +54,5 @@ supabase/.branches/
 # Temporary databases / test artifacts
 *.sql.tmp
 natch_test/
+# Supabase CLI local state
+backend/supabase/.temp/

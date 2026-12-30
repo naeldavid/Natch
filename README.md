@@ -78,6 +78,32 @@ npm run db:push             # apply migrations to your Supabase project
 npm run dev                 # http://localhost:3000
 ```
 
+#### Local dev stack without Docker
+
+If Docker / the Supabase CLI is unavailable, `npm run dev:local` runs the full API locally against PostgreSQL + PostgREST while email/password auth stays in Supabase Cloud:
+
+```bash
+cd backend
+# In .env: SUPABASE_REMOTE_URL=https://<project>.supabase.co
+#          SUPABASE_URL=http://127.0.0.1:54321
+#          SUPABASE_JWT_SECRET / SUPABASE_SERVICE_ROLE_KEY from the Supabase dashboard
+npm run dev:local           # starts PostgREST :3001, gateway :54321, seeds accounts, starts API :3000
+```
+
+It requires local PostgreSQL on `:5432` and PostgREST (`brew install postgrest`). It creates/migrates `natch_dev` on first run, and is safe to re-run.
+
+### Test accounts (development only)
+
+`npm run seed:test-users` (also run automatically by `npm run dev:local`) creates/refreshes the three accounts below and their sample data (customer address, verified provider profile with weekly availability, payout account and 3 approved services). All accounts share the same password:
+
+| Role | Email | Password |
+|------|-------|----------|
+| Admin | `admin@natch.sn` | `NatchTest2026!` |
+| Client (customer) | `client@natch.sn` | `NatchTest2026!` |
+| Prestataire (provider) | `prestataire@natch.sn` | `NatchTest2026!` |
+
+Override the password with `TEST_USER_PASSWORD=... npm run seed:test-users`. Never run this seeding script against production.
+
 ### Database tests (local PostgreSQL)
 ```bash
 cd backend
