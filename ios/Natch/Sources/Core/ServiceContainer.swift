@@ -10,7 +10,11 @@ import SwiftUI
 final class ServiceContainer: ObservableObject {
     /// App-wide shared instance. Views create view models with this default;
     /// tests inject a container built over a mock transport instead.
-    static let shared = ServiceContainer()
+    ///
+    /// Reading the immutable shared reference is safe from nonisolated
+    /// contexts (e.g. default argument expressions); a nonisolated init only
+    /// assigns stored properties — all mutable state stays MainActor-isolated.
+    nonisolated static let shared = ServiceContainer()
 
     // Infrastructure
     let api: APIClient
@@ -34,7 +38,7 @@ final class ServiceContainer: ObservableObject {
     @Published var isCheckingSession = true
     @Published var publicConfig: PublicConfig = .empty
 
-    init(api: APIClient? = nil) {
+    nonisolated init(api: APIClient? = nil) {
         let keychain = KeychainService()
         let userDefaults = UserDefaultsService()
         self.keychain = keychain

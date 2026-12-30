@@ -277,7 +277,7 @@ struct ConversationView: View {
                 }
                 .padding(Spacing.screenPadding)
             }
-            .onChange(of: viewModel.messages.count) { _ in
+            .onChange(of: viewModel.messages.count) { _, _ in
                 if let last = viewModel.messages.last {
                     proxy.scrollTo(last.id, anchor: .bottom)
                 }

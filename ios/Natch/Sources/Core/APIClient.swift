@@ -378,9 +378,7 @@ final class APIClient: APIClientProtocol, @unchecked Sendable {
     private func executeNoRetry(_ request: APIRequest) async throws -> Data {
         var urlRequest = try buildURLRequest(request)
         if request.requiresAuth {
-            lock.lock()
-            let token = accessToken
-            lock.unlock()
+            let token = lock.withLock { accessToken }
             if let token {
                 urlRequest.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             }

@@ -1,7 +1,10 @@
 import Foundation
 
-/// UserDefaults wrapper for app preferences
-final class UserDefaultsService: ObservableObject {
+/// UserDefaults wrapper for app preferences.
+/// `UserDefaults` is thread-safe and this class holds no mutable state of its
+/// own, so it is safe to share across isolation domains (e.g. the nonisolated
+/// `ServiceContainer` initializer).
+final class UserDefaultsService: ObservableObject, @unchecked Sendable {
     private let defaults = UserDefaults.standard
     private let suiteName = "sn.natch.app"
     

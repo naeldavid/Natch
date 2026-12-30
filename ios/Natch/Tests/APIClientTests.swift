@@ -232,8 +232,8 @@ final class APIClientTests: XCTestCase {
         keychain.setAccessToken(makeJWT(expiry: Date().addingTimeInterval(3600)))
         keychain.setRefreshToken("bad-refresh")
 
-        var unauthenticatedNotified = false
-        client.onUnauthenticated = { unauthenticatedNotified = true }
+        let unauthenticatedNotified = LockedFlag()
+        client.onUnauthenticated = { unauthenticatedNotified.set() }
 
         MockURLProtocol.handler = { request in
             if request.url?.path.contains("auth/refresh") == true {
@@ -256,7 +256,7 @@ final class APIClientTests: XCTestCase {
         } catch {
             XCTFail("Wrong error type: \(error)")
         }
-        XCTAssertTrue(unauthenticatedNotified)
+        XCTAssertTrue(unauthenticatedNotified.value)
         XCTAssertNil(keychain.getAccessToken())
     }
 
@@ -317,5 +317,17 @@ final class APIClientTests: XCTestCase {
         let header = segment(["alg": "HS256", "typ": "JWT"])
         let payload = segment(["exp": Int(expiry.timeIntervalSince1970), "sub": "user-1"])
         return "\(header).\(payload).signature"
+    }
+}
+
+/// Thread-safe flag for callbacks invoked from `@Sendable` closures in tests.
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+
+    var value: Bool { lock.withLock { flag } }
+
+    func set() {
+        lock.withLock { flag = true }
     }
 }

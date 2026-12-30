@@ -283,7 +283,7 @@ struct BookingFlowView: View {
         VStack(alignment: .leading, spacing: Spacing.lg) {
             DatePicker("Date", selection: $viewModel.selectedDate, in: Date()..., displayedComponents: .date)
                 .datePickerStyle(.compact)
-                .onChange(of: viewModel.selectedDate) { _ in
+                .onChange(of: viewModel.selectedDate) { _, _ in
                     Task { await viewModel.loadSlots() }
                 }
 

@@ -79,7 +79,7 @@ struct PaymentAccountView: View {
         .navigationBarTitleDisplayMode(.inline)
         .background(Color.background.ignoresSafeArea())
         .task { await viewModel.load() }
-        .onChange(of: viewModel.didSave) { saved in
+        .onChange(of: viewModel.didSave) { _, saved in
             if saved { viewModel.destination = "" }
         }
     }
