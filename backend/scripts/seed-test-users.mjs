@@ -918,7 +918,9 @@ async function ensureDemoBooking(spec, { catalog, clientId, providerProfileId, p
         throw new Error(`refresh demo booking ${spec.key}: ${updateError.message}`);
       }
     }
-    return { id: existing.id, serviceId, pricing, timeline, created: false };
+    // Need to fetch booking number for existing
+    const { data: bn } = await supabase.from('bookings').select('booking_number').eq('id', existing.id).single();
+    return { id: existing.id, serviceId, pricing, timeline, created: false, spec, bookingNumber: bn?.booking_number };
   }
 
   const insertRow = {
@@ -999,7 +1001,7 @@ async function ensureDemoBooking(spec, { catalog, clientId, providerProfileId, p
     );
   }
 
-  return { id: createdBooking.id, serviceId, pricing, timeline, created: true };
+  return { id: createdBooking.id, serviceId, pricing, timeline, created: true, spec, bookingNumber: createdBooking.booking_number };
 }
 
 async function ensureLedgerEntry(entry) {
@@ -1323,7 +1325,117 @@ async function ensureDemoData({ clientUser, providerUser, providerProfile, servi
     paymentCount: paymentsByBookingKey.size,
     reviewCount: specs.filter((spec) => spec.review).length,
     balance,
+    bookings: bookingContexts,
   };
+}
+
+
+// ---------------------------------------------------------------------------
+// Demo discussions — conversations + messages
+// ---------------------------------------------------------------------------
+
+async function ensureDemoDiscussions({ clientUser, providerUser, bookings }) {
+  if (bookings.size === 0) return;
+
+  const providerUserId = providerUser.id;
+  const clientUserId = clientUser.id;
+  const low = clientUserId < providerUserId ? clientUserId : providerUserId;
+  const high = clientUserId < providerUserId ? providerUserId : clientUserId;
+
+  // Get or create the single conversation for this participant pair
+  let { data: conversation } = await supabase
+    .from('conversations')
+    .select('id, booking_id')
+    .eq('participant_low', low)
+    .eq('participant_high', high)
+    .maybeSingle();
+
+  if (!conversation) {
+    const firstBooking = bookings.values().next().value;
+    const { data: conv, error } = await supabase
+      .from('conversations')
+      .insert({
+        participant_low: low,
+        participant_high: high,
+        booking_id: firstBooking.id,
+      })
+      .select('id')
+      .single();
+    if (error) throw error;
+    conversation = conv;
+  }
+
+  // Build ALL messages for ALL bookings in chronological order
+  const allMessages = [];
+  const now = new Date();
+
+  for (const [key, ctx] of bookings) {
+    const spec = ctx.spec;
+    if (!spec) continue;
+
+    const isCompleted = spec.status === 'completed';
+    const isInProgress = spec.status === 'in_progress';
+    const isConfirmed = spec.status === 'confirmed';
+    const isActive = ['pending', 'accepted', 'confirmed', 'in_progress'].includes(spec.status);
+
+    if (!isActive && !isCompleted) continue;
+
+    const baseTime = new Date(spec.createdAt);
+
+    if (isCompleted) {
+      allMessages.push(
+        { conversation_id: conversation.id, sender_id: clientUserId, content: `[${ctx.bookingNumber ?? ctx.spec?.key ?? 'booking'}] Bonjour, je confirme ma réservation. Merci !`, message_type: 'text', created_at: new Date(baseTime.getTime() + 10 * 60000).toISOString() },
+        { conversation_id: conversation.id, sender_id: providerUserId, content: `[${ctx.bookingNumber ?? ctx.spec?.key ?? 'booking'}] Bonjour ! C'est noté, je serai là à l'heure prévue.`, message_type: 'text', created_at: new Date(baseTime.getTime() + 20 * 60000).toISOString() },
+        { conversation_id: conversation.id, sender_id: providerUserId, content: `[${ctx.bookingNumber ?? ctx.spec?.key ?? 'booking'}] Prestation terminée, tout est propre. Merci de votre confiance !`, message_type: 'text', created_at: new Date(now.getTime() - 2 * 3600000).toISOString() },
+        { conversation_id: conversation.id, sender_id: clientUserId, content: `[${ctx.bookingNumber ?? ctx.spec?.key ?? 'booking'}] Parfait, merci beaucoup !`, message_type: 'text', created_at: new Date(now.getTime() - 1 * 3600000).toISOString() }
+      );
+    } else if (isInProgress) {
+      allMessages.push(
+        { conversation_id: conversation.id, sender_id: clientUserId, content: `[${ctx.bookingNumber ?? ctx.spec?.key ?? 'booking'}] Bonjour, la fuite est sous l'évier de la cuisine.`, message_type: 'text', created_at: new Date(baseTime.getTime() + 15 * 60000).toISOString() },
+        { conversation_id: conversation.id, sender_id: providerUserId, content: `[${ctx.bookingNumber ?? ctx.spec?.key ?? 'booking'}] Compris, j'arrive dans 20 minutes.`, message_type: 'text', created_at: new Date(now.getTime() - 30 * 60000).toISOString() }
+      );
+    } else if (isConfirmed) {
+      allMessages.push(
+        { conversation_id: conversation.id, sender_id: clientUserId, content: `[${ctx.bookingNumber ?? ctx.spec?.key ?? 'booking'}] Bonjour, je confirme l'adresse : Sacré-Cœur 3, Villa 128.`, message_type: 'text', created_at: new Date(baseTime.getTime() + 10 * 60000).toISOString() },
+        { conversation_id: conversation.id, sender_id: providerUserId, content: `[${ctx.bookingNumber ?? ctx.spec?.key ?? 'booking'}] C'est noté, je viendrai avec le matériel nécessaire.`, message_type: 'text', created_at: new Date(baseTime.getTime() + 25 * 60000).toISOString() }
+      );
+    } else if (spec.status === 'accepted') {
+      allMessages.push(
+        { conversation_id: conversation.id, sender_id: providerUserId, content: `[${ctx.bookingNumber ?? ctx.spec?.key ?? 'booking'}] Votre demande a été acceptée. En attente de votre paiement pour confirmer.`, message_type: 'text', created_at: new Date(baseTime.getTime() + 5 * 60000).toISOString() }
+      );
+    }
+  }
+
+  // Sort by created_at
+  allMessages.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+
+  if (allMessages.length > 0) {
+    // Check existing
+    const { data: existing } = await supabase
+      .from('messages')
+      .select('id')
+      .eq('conversation_id', conversation.id)
+      .limit(1);
+
+    if (!existing || existing.length === 0) {
+      assertOk(
+        await supabase.from('messages').insert(allMessages),
+        'insert demo messages',
+      );
+      // Update conversation last_message_at and booking_id (latest active booking)
+      const lastMsg = allMessages[allMessages.length - 1];
+      const latestActiveBooking = [...bookings.values()].reverse().find(b => 
+        ['pending', 'accepted', 'confirmed', 'in_progress', 'completed'].includes(b.spec?.status ?? '')
+      );
+      await supabase
+        .from('conversations')
+        .update({ 
+          last_message_at: lastMsg.created_at,
+          booking_id: latestActiveBooking?.id ?? firstBooking.id
+        })
+        .eq('id', conversation.id);
+    }
+  }
 }
 
 async function main() {
@@ -1347,6 +1459,12 @@ async function main() {
     providerUser: authUsers.provider,
     providerProfile,
     services,
+  });
+
+  await ensureDemoDiscussions({
+    clientUser: authUsers.client,
+    providerUser: authUsers.provider,
+    bookings: demo.bookings,
   });
 
   console.log('\nTest credentials (development only):');

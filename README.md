@@ -94,39 +94,15 @@ npm run dev:local           # starts PostgREST :3001, gateway :54321, seeds acco
 
 It requires local PostgreSQL on `:5432` and PostgREST (`brew install postgrest`). It creates/migrates `natch_dev` on first run, and is safe to re-run.
 
-### Test accounts (development only)
+## Demo dataset (local development)
 
-`npm run seed:test-users` (also run automatically by `npm run dev:local`) creates/refreshes the three accounts below and an idempotent demo dataset: customer address, verified provider profile with weekly availability, payout account, 6 approved services with photos, 11 bookings covering every key status (pending requests, confirmed today/upcoming, in progress, completed, rejected, cancelled), 6 succeeded payments with ledger entries, payout history (paid, processing, failed), and 3 customer reviews. All accounts share the same password:
+`npm run seed:test-users` (also run automatically by `npm run dev:local`) creates/refreshes the three accounts below and an idempotent demo dataset: customer address, verified provider profile with weekly availability, payout account, 6 approved services with photos, 11 bookings covering every key status (pending requests, confirmed today/upcoming, in progress, completed, rejected, cancelled), 6 succeeded payments with ledger entries, payout history (paid, processing, failed), 3 customer reviews, and a conversation with 19 messages across all bookings. All accounts share the same password:
 
-| Role | Email | Password |
-|------|-------|----------|
-| Admin | `admin@natch.sn` | `NatchTest2026!` |
-| Client (customer) | `client@natch.sn` | `NatchTest2026!` |
-| Prestataire (provider) | `prestataire@natch.sn` | `NatchTest2026!` |
-
-Override the password with `TEST_USER_PASSWORD=... npm run seed:test-users`. Never run this seeding script against production.
-
-### Database tests (local PostgreSQL)
-```bash
-cd backend
-./supabase/tests/run_all_tests.sh   # recreates clean DBs, applies migrations, runs RLS + RPC suites
-```
-
-### Admin dashboard
-```bash
-cd admin-dashboard
-cp .env.example .env        # set VITE_API_URL
-npm install
-npm run dev                 # http://localhost:5173
-```
-
-### iOS
-```bash
-cd ios/Natch
-xcodegen generate           # regenerate Natch.xcodeproj from project.yml
-open Natch.xcodeproj        # build & run on an iOS 18+ Simulator
-```
-Debug builds target the local backend (`http://localhost:3000/api/v1`, see `Config/Debug.xcconfig`). Release builds target `https://api.natch.sn/api/v1` — set the `API_BASE_URL` build setting (or `Info.plist` value) to your deployed API host before archiving.
+| Role       | Email                 | Password          |
+|------------|-----------------------|-------------------|
+| Admin      | `admin@natch.sn`     | `NatchTest2026!` |
+| Customer   | `client@natch.sn`    | `NatchTest2026!` |
+| Provider   | `prestataire@natch.sn` | `NatchTest2026!` |
 
 With the local stack running (`cd backend && npm run dev:local`), sign in with the test accounts above to see each role's entry point: `admin@natch.sn` → admin dashboard (Tableau, Utilisateurs, Modération, Réservations, Profil), `prestataire@natch.sn` → provider workspace (dashboard, services with photos, bookings, gains/décaissements), `client@natch.sn` → customer marketplace and bookings. To refresh demo data manually: `cd backend && npm run seed:test-users`.
 
