@@ -23,7 +23,7 @@ This roadmap reflects the **actual** state of the repository. It is deliberately
 - [x] Provider-agnostic payment abstraction + commission engine + append-only ledger
 - [x] Centralized error handling, Zod validation, rate limiting, audit logging
 - [x] React/TypeScript admin dashboard with all admin workflows
-- [x] CI for backend, dashboard, database and iOS build
+- [x] CI for backend, dashboard and database; iOS build/tests run locally with Xcode
 
 ## Phase 2 — iOS application ✅ (complete)
 

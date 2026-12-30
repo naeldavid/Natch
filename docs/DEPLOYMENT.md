@@ -139,7 +139,8 @@ Then archive and upload via Xcode (TestFlight/App Store).
 - **backend**: typecheck, lint, tests
 - **admin-dashboard**: typecheck, lint, tests, build
 - **database**: migrations + RLS + RPC suites against a Postgres service container
-- **ios**: XcodeGen generate + simulator build (no signing)
+
+iOS is intentionally **not** built or tested in CI: Xcode builds and unit tests run locally on the maintainer's Mac (`cd ios/Natch && xcodebuild -project Natch.xcodeproj -scheme Natch -destination 'platform=iOS Simulator,name=iPhone 17' build test`).
 
 ## Post-deployment checklist
 

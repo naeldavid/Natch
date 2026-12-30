@@ -15,7 +15,7 @@ Natch/
 ├── admin-dashboard/     React + TypeScript (Vite) administration dashboard
 ├── ios/                 SwiftUI iOS app (customer + provider experiences)
 ├── docs/                Architecture, database, API, security, payments, deployment
-└── .github/workflows/   CI (backend, dashboard, database, iOS build)
+└── .github/workflows/   CI (backend, dashboard, database) — iOS built & tested locally with Xcode
 ```
 
 ## Technology stack
@@ -130,7 +130,7 @@ Debug builds target the local backend (`http://localhost:3000/api/v1`, see `Conf
 
 With the local stack running (`cd backend && npm run dev:local`), sign in with the test accounts above to see each role's entry point: `admin@natch.sn` → admin dashboard (Tableau, Utilisateurs, Modération, Réservations, Profil), `prestataire@natch.sn` → provider workspace (dashboard, services with photos, bookings, gains/décaissements), `client@natch.sn` → customer marketplace and bookings. To refresh demo data manually: `cd backend && npm run seed:test-users`.
 
-Build and test from the command line:
+Build and test locally on macOS with Xcode / `xcodebuild` (iOS is never built in CI):
 ```bash
 cd ios/Natch
 xcodebuild -project Natch.xcodeproj -scheme Natch \
@@ -146,14 +146,14 @@ The stack is aligned with current mobile and API engineering practice ([OWASP AP
 - **Swift Concurrency correctness**: UI state is `@MainActor`-isolated, DTOs are `Sendable` value types, and `APIClient` is the only `@unchecked Sendable` boundary (guarded by `NSLock` for tokens and single-flight refresh). Runs in Swift 5 language mode today and is structured to adopt Swift 6 strict concurrency incrementally.
 - **Privacy by design**: `PrivacyInfo.xcprivacy` privacy manifest bundled in the app, no third-party trackers/SDKs, tokens stored in the Keychain (never `UserDefaults`), ATS enforced with a dev-only localhost exception, usage strings in French.
 - **Resilience & UX**: fail-fast networking (no indefinite `waitsForConnectivity`), French error envelope mapping, honest loading/empty/error/unavailable states, no simulated payment success, Dynamic Type + VoiceOver accessibility labels, adaptive light/dark palette.
-- **Deterministic tooling**: `project.yml` + XcodeGen, no committed `Package.resolved` hacks, CI builds and runs the unit test suite on a simulator.
+- **Deterministic tooling**: `project.yml` + XcodeGen, no committed `Package.resolved` hacks. iOS builds and unit tests are run locally on the maintainer's Mac with Xcode and an iOS Simulator (`xcodebuild`); GitHub Actions intentionally does not build iOS.
 - **Store readiness**: privacy manifest, `ITSAppUsesNonExemptEncryption=false`, bundle ID `sn.natch.ios`, iPhone family, versioned build settings; App Store Connect metadata/screenshots and TestFlight remain release tasks.
 
 **Backend & data**
 - **API security (OWASP API Top 10)**: object-level authorization in services plus PostgreSQL RLS; function-level authorization (`requireAuth`, admin middleware); property-level allow-listing through Zod schemas; rate limiting and Helmet; idempotency keys on money-moving endpoints; strict error envelope; webhook signatures verified against provider APIs before state changes.
 - **Money integrity**: integer XOF arithmetic only, single global commission in basis points (unset by default), immutable commission snapshot per payment, append-only balanced ledger.
 - **Operability**: strict TypeScript + ESLint, structured logging (pino) with request IDs and audit log, `/health` endpoint, 12-factor env configuration, versioned `/api/v1` routes, migrations under version control.
-- **Delivery**: frequent trunk-based commits, CI gates (typecheck · lint · unit/integration tests · build) for backend, dashboard and iOS; Vercel for the static admin dashboard; a long-running Node host for the API (webhooks/sweeps); Supabase/PostgreSQL for data.
+- **Delivery**: frequent trunk-based commits, CI gates (typecheck · lint · unit/integration tests · build) for backend and dashboard plus database suites; iOS builds/tests run locally with Xcode; Vercel for the static admin dashboard; a long-running Node host for the API (webhooks/sweeps); Supabase/PostgreSQL for data.
 
 ## Documentation
 
