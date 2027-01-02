@@ -2,23 +2,35 @@
  * Natch backend — entry point.
  *
  * Mount order matters:
- *  1. Security middleware (helmet, CORS, request id, rate limiting)
- *  2. Payment provider webhooks with RAW body (signature verification)
- *  3. JSON body parsing
- *  4. API routers
- *  5. 404 + centralized error handler
+ *  1. Security middleware (helmet, CORS, request context, timeout)
+ *  2. Health/readiness/metrics endpoints (not rate limited)
+ *  3. Global rate limiter
+ *  4. Payment provider webhooks with RAW body (signature verification)
+ *  5. JSON body parsing
+ *  6. API routers
+ *  7. 404 + centralized error handler
  */
 
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
-import morgan from 'morgan';
-import { randomUUID } from 'node:crypto';
 import type { Server } from 'node:http';
 import { config } from './config/index.js';
 import { logger } from './shared/logger.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
-import { apiLimiter } from './middleware/rateLimiter.js';
+import { apiLimiter, closeRateLimitStore } from './middleware/rateLimiter.js';
+import {
+  createRequestTimeoutMiddleware,
+  requestContextMiddleware,
+} from './middleware/observability.js';
+import {
+  captureException,
+  flushErrorReporting,
+  initErrorReporting,
+} from './shared/errorReporting.js';
+import { sendAlertInBackground } from './shared/alerting.js';
+import healthRoutes from './modules/health/routes.js';
+import storageRoutes from './modules/storage/routes.js';
 
 // Register payment adapters (side-effect import order: mock only outside prod)
 import './modules/payments/adapters/register.js';
@@ -40,7 +52,8 @@ import platformRoutes from './modules/platform/routes.js';
 const app = express();
 
 // Trust proxy for correct client IP behind load balancers
-app.set('trust proxy', 1);
+app.set('trust proxy', config.trustProxyHops);
+app.disable('x-powered-by');
 
 // Security headers
 app.use(
@@ -60,33 +73,16 @@ app.use(
   }),
 );
 
-// Request ID
-app.use((req, res, next) => {
-  const requestId = (req.headers['x-request-id'] as string) || randomUUID();
-  req.headers['x-request-id'] = requestId;
-  res.setHeader('X-Request-ID', requestId);
-  next();
-});
+// Request correlation ID, structured access logs, metrics and timeout
+app.use(requestContextMiddleware);
+app.use(createRequestTimeoutMiddleware(config.server.requestTimeoutMs));
+
+// Liveness, readiness and metrics (excluded from API rate limiting so probes
+// and scrapers are not throttled by user traffic).
+app.use(healthRoutes);
 
 // Global rate limiter
 app.use(apiLimiter);
-
-// Logging
-app.use(
-  morgan(config.isDevelopment ? 'dev' : 'combined', {
-    stream: { write: (msg) => logger.info(msg.trim()) },
-  }),
-);
-
-// Health check
-app.get('/health', (_req, res) => {
-  res.json({
-    status: 'ok',
-    timestamp: new Date().toISOString(),
-    version: '2.0.0',
-    environment: config.nodeEnv,
-  });
-});
 
 // ---------------------------------------------------------------------------
 // Webhooks BEFORE the JSON parser (raw body required for verification)
@@ -100,6 +96,7 @@ app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 // ---------------------------------------------------------------------------
 // API routes
 // ---------------------------------------------------------------------------
+app.use('/api/v1/storage', storageRoutes);
 app.use('/api/v1/auth', authRoutes);
 app.use('/api/v1/users', userRoutes);
 app.use('/api/v1/providers', providerRoutes);
@@ -128,15 +125,24 @@ app.use(errorHandler);
 const isEntryPoint = process.argv[1] && import.meta.url === `file://${process.argv[1]}`;
 
 export function startServer(): Server {
+  if (config.isProduction && !config.rateLimit.usesRedis) {
+    logger.fatal('REDIS_URL is required in production for shared rate limiting');
+    process.exit(1);
+  }
+  initErrorReporting();
+
   const server = app.listen(config.port, () => {
     logger.info(`Natch API démarrée sur le port ${config.port} (${config.nodeEnv})`);
     logger.info(`API: ${config.apiUrl}/api/v1`);
   });
 
-  // Background sweep: expire stale accepted bookings every 10 minutes.
-  // (In a multi-instance deployment this would move to a queue/cron; the
-  // operation is idempotent and safe to run from each instance.)
-  const sweepInterval = setInterval(async () => {
+  // HTTP server timeouts: bound connection/header handling while the
+  // application-level timeout handles handler deadlines.
+  server.requestTimeout = config.server.requestTimeoutMs + 5_000;
+  server.headersTimeout = 60_000;
+  server.keepAliveTimeout = 65_000;
+
+  const runSweep = async () => {
     try {
       const { expireStaleBookings } = await import('./modules/payments/service.js');
       const { getSupabaseAdmin } = await import('./shared/supabase.js');
@@ -144,24 +150,82 @@ export function startServer(): Server {
       if (expired > 0) {
         logger.info({ expired }, 'Expired bookings swept');
       }
-    } catch (err) {
-      logger.error({ err }, 'Booking expiry sweep failed');
+    } catch (error) {
+      logger.error(
+        { errorName: error instanceof Error ? error.name : 'UnknownError' },
+        'Booking expiry sweep failed',
+      );
+      captureException(error, { route: 'background:booking-expiry-sweep' });
+      sendAlertInBackground({
+        key: 'booking-expiry-sweep',
+        severity: 'warning',
+        title: 'Booking expiry sweep failed',
+        message: 'Stale booking expiration did not complete.',
+      });
     }
-  }, 10 * 60 * 1000);
+  };
 
-  function shutdown(signal: string) {
+  // Background sweep: expire stale accepted bookings every 10 minutes.
+  // (In a multi-instance deployment this moves to a queue/cron; the
+  // operation is idempotent and safe to run from each instance.)
+  const sweepInterval = setInterval(() => {
+    void runSweep();
+  }, 10 * 60 * 1000);
+  sweepInterval.unref();
+
+  let shuttingDown = false;
+
+  function shutdown(signal: string, exitCode = 0) {
+    if (shuttingDown) return;
+    shuttingDown = true;
     logger.info({ signal }, 'Arrêt gracieux…');
     clearInterval(sweepInterval);
-    server.close(() => {
-      logger.info('Serveur arrêté');
-      process.exit(0);
+
+    // Stop accepting new connections and close idle keep-alive sockets; wait
+    // for in-flight requests up to the configured grace period.
+    server.close(async () => {
+      try {
+        await closeRateLimitStore();
+        await flushErrorReporting();
+      } finally {
+        logger.info('Serveur arrêté');
+        process.exit(exitCode);
+      }
     });
-    // Force exit if connections hang
-    setTimeout(() => process.exit(1), 10_000).unref();
+    server.closeIdleConnections?.();
+
+    const forceTimer = setTimeout(() => {
+      logger.warn('Graceful shutdown deadline reached — closing connections');
+      server.closeAllConnections?.();
+      setTimeout(() => process.exit(exitCode), 500).unref();
+    }, config.server.shutdownGraceMs);
+    forceTimer.unref();
   }
 
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
+
+  process.on('unhandledRejection', (reason) => {
+    logger.error(
+      { errorName: reason instanceof Error ? reason.name : typeof reason },
+      'Unhandled promise rejection',
+    );
+    captureException(reason, { route: 'process:unhandledRejection' });
+    sendAlertInBackground({
+      key: 'unhandled-rejection',
+      severity: 'critical',
+      title: 'Unhandled promise rejection',
+      message: 'A background promise rejected without a handler.',
+    });
+  });
+
+  process.on('uncaughtException', (error) => {
+    logger.fatal({ errorName: error.name }, 'Uncaught exception — shutting down');
+    captureException(error, { route: 'process:uncaughtException' });
+    void flushErrorReporting(1_500).finally(() => {
+      shutdown('uncaughtException', 1);
+    });
+  });
 
   return server;
 }

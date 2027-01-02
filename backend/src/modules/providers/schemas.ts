@@ -24,12 +24,12 @@ export const updateProviderProfileSchema = z.object({
   maxConcurrentBookings: z.number().int().min(1).max(20).optional(),
 });
 
-export const verificationDocumentSchema = z.object({
+// Verification documents are uploaded as raw binary with the declared
+// document type and optional display file name in the query string. The
+// storage path is always generated server-side (see verificationDocuments.ts).
+export const verificationDocumentUploadQuerySchema = z.object({
   documentType: z.enum(['national_id', 'passport', 'business_permit', 'certificate', 'other']),
-  filePath: z.string().min(1).max(500),
-  fileName: z.string().min(1).max(255),
-  mimeType: z.string().min(1).max(100),
-  fileSizeBytes: z.number().int().positive().max(10 * 1024 * 1024),
+  fileName: z.string().min(1).max(255).optional(),
 });
 
 export const weeklyAvailabilitySchema = z.object({

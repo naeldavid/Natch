@@ -205,52 +205,6 @@ export async function getPublicProviderProfile(
 // Verification
 // ---------------------------------------------------------------------------
 
-export interface VerificationDocumentInput {
-  documentType: 'national_id' | 'passport' | 'business_permit' | 'certificate' | 'other';
-  filePath: string;
-  fileName: string;
-  mimeType: string;
-  fileSizeBytes: number;
-}
-
-export async function submitVerificationDocument(
-  supabase: AdminClient,
-  userId: string,
-  input: VerificationDocumentInput,
-) {
-  const { data: profile } = await supabase
-    .from('provider_profiles')
-    .select('id, verification_status')
-    .eq('user_id', userId)
-    .maybeSingle();
-
-  if (!profile) {
-    throw new NotFoundError('Provider profile');
-  }
-  if (profile.verification_status === 'verified') {
-    throw new ConflictError('Vous êtes déjà vérifié');
-  }
-
-  const { data, error } = await supabase
-    .from('provider_verification_documents')
-    .insert({
-      provider_id: profile.id,
-      document_type: input.documentType,
-      file_path: input.filePath,
-      file_name: input.fileName,
-      mime_type: input.mimeType,
-      file_size_bytes: input.fileSizeBytes,
-      status: 'pending',
-    })
-    .select('id, document_type, file_path, file_name, mime_type, file_size_bytes, status, review_note, created_at')
-    .single();
-
-  if (error || !data) {
-    throw new ValidationError('Échec de l\'ajout du document');
-  }
-  return data;
-}
-
 export async function listMyVerificationDocuments(
   supabase: AdminClient,
   userId: string,
@@ -267,7 +221,7 @@ export async function listMyVerificationDocuments(
 
   const { data, error } = await supabase
     .from('provider_verification_documents')
-    .select('id, document_type, file_path, file_name, mime_type, file_size_bytes, status, review_note, created_at, reviewed_at')
+    .select('id, document_type, file_path, file_name, mime_type, file_size_bytes, checksum_sha256, status, review_note, created_at, reviewed_at')
     .eq('provider_id', profile.id)
     .order('created_at', { ascending: true });
 

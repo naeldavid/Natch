@@ -67,6 +67,40 @@ export class InternalError extends AppError {
   }
 }
 
+/** A required infrastructure dependency is temporarily unavailable. */
+export class ServiceUnavailableError extends AppError {
+  constructor(
+    message = 'Service temporarily unavailable',
+    code = 'SERVICE_UNAVAILABLE',
+    details?: Record<string, unknown>,
+  ) {
+    super(code, message, 503, details);
+    this.name = 'ServiceUnavailableError';
+  }
+}
+
+export class PayloadTooLargeError extends AppError {
+  constructor(message = 'Request payload too large') {
+    super('PAYLOAD_TOO_LARGE', message, 413);
+    this.name = 'PayloadTooLargeError';
+  }
+}
+
+export class UnsupportedMediaTypeError extends AppError {
+  constructor(message = 'Unsupported media type') {
+    super('UNSUPPORTED_MEDIA_TYPE', message, 415);
+    this.name = 'UnsupportedMediaTypeError';
+  }
+}
+
+/** Request exceeded the configured server-side processing deadline. */
+export class RequestTimeoutError extends AppError {
+  constructor(message = 'Request timed out') {
+    super('REQUEST_TIMEOUT', message, 504);
+    this.name = 'RequestTimeoutError';
+  }
+}
+
 /**
  * The global commission rate has not been configured by an administrator.
  * Payment processing is intentionally blocked until it is set.

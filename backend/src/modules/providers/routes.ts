@@ -1,11 +1,24 @@
 import { Router } from 'express';
+import express from 'express';
 import { z } from 'zod';
+import { config } from '../../config/index.js';
 import { requireAuth, type AuthenticatedRequest } from '../../middleware/auth.js';
 import { asyncHandler } from '../../middleware/errorHandler.js';
 import { validateBody, validateParams, validateQuery } from '../../middleware/validation.js';
-import { mutationLimiter } from '../../middleware/rateLimiter.js';
+import { downloadLimiter, mutationLimiter } from '../../middleware/rateLimiter.js';
 import { getSupabaseAdmin } from '../../shared/supabase.js';
+import { UnsupportedMediaTypeError } from '../../shared/errors.js';
 import * as providersService from './service.js';
+import {
+  createVerificationDocument,
+  deleteVerificationDocument,
+  getMyDocumentDownloadUrl,
+  replaceVerificationDocument,
+} from './verificationDocuments.js';
+import {
+  ALLOWED_VERIFICATION_MIME_LIST,
+  normalizeMimeType,
+} from './documentStorage.js';
 import {
   becomeProviderSchema,
   paymentAccountSchema,
@@ -13,13 +26,35 @@ import {
   unavailableDateSchema,
   updateProviderProfileSchema,
   updateWeeklyAvailabilitySchema,
-  verificationDocumentSchema,
+  verificationDocumentUploadQuerySchema,
   weeklyAvailabilitySchema,
 } from './schemas.js';
 
 const router = Router();
 
 const idParamSchema = z.object({ id: z.string().uuid() });
+
+/**
+ * Raw binary parser restricted to allowlisted document MIME types and the
+ * configured maximum size. Non-allowlisted types are not parsed and are
+ * rejected explicitly by the handler below.
+ */
+const rawDocumentUpload = express.raw({
+  type: (req) => {
+    const mime = normalizeMimeType(req.headers['content-type']);
+    return ALLOWED_VERIFICATION_MIME_LIST.includes(mime);
+  },
+  limit: config.storage.verificationDocMaxBytes,
+});
+
+function assertAllowedUploadContentType(contentType: string | undefined): void {
+  const mime = normalizeMimeType(contentType);
+  if (!ALLOWED_VERIFICATION_MIME_LIST.includes(mime)) {
+    throw new UnsupportedMediaTypeError(
+      'Format de document non pris en charge (JPEG, PNG, WebP ou PDF uniquement)',
+    );
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Public
@@ -110,14 +145,74 @@ router.get(
 router.post(
   '/me/verification/documents',
   mutationLimiter,
-  validateBody(verificationDocumentSchema),
+  validateQuery(verificationDocumentUploadQuerySchema),
+  rawDocumentUpload,
   asyncHandler(async (req: AuthenticatedRequest, res) => {
-    const document = await providersService.submitVerificationDocument(
+    assertAllowedUploadContentType(req.headers['content-type']);
+    const q = req.query as unknown as z.infer<typeof verificationDocumentUploadQuerySchema>;
+    const document = await createVerificationDocument(
       getSupabaseAdmin(),
       req.user!.id,
-      req.body,
+      {
+        documentType: q.documentType,
+        fileName: q.fileName,
+        mimeType: req.headers['content-type'],
+        data: req.body,
+      },
     );
     res.status(201).json({ data: { document } });
+  }),
+);
+
+router.put(
+  '/me/verification/documents/:id',
+  mutationLimiter,
+  validateParams(idParamSchema),
+  validateQuery(verificationDocumentUploadQuerySchema),
+  rawDocumentUpload,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    assertAllowedUploadContentType(req.headers['content-type']);
+    const q = req.query as unknown as z.infer<typeof verificationDocumentUploadQuerySchema>;
+    const document = await replaceVerificationDocument(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.params.id,
+      {
+        documentType: q.documentType,
+        fileName: q.fileName,
+        mimeType: req.headers['content-type'],
+        data: req.body,
+      },
+    );
+    res.json({ data: { document } });
+  }),
+);
+
+router.delete(
+  '/me/verification/documents/:id',
+  mutationLimiter,
+  validateParams(idParamSchema),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    await deleteVerificationDocument(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.params.id,
+    );
+    res.status(204).end();
+  }),
+);
+
+router.get(
+  '/me/verification/documents/:id/download',
+  downloadLimiter,
+  validateParams(idParamSchema),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const link = await getMyDocumentDownloadUrl(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.params.id,
+    );
+    res.json({ data: link });
   }),
 );
 

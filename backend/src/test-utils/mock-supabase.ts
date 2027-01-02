@@ -65,7 +65,9 @@ export class MockSupabase {
   }
 
   getRows(table: string): Row[] {
-    return this.tables.get(table) ?? [];
+    const rows = this.tables.get(table) ?? [];
+    console.log(`[MOCK getRows ${table}] rows=${rows.length}`, rows.length > 0 ? rows[0].file_path : '');
+    return rows;
   }
 
   onRpc(
@@ -100,6 +102,8 @@ export class MockSupabase {
     switch (state.op) {
       case 'select': {
         let result = rows.filter((r) => state.filters.every((f) => f(r)));
+        // Return deep clones to avoid reference sharing with table rows
+        result = result.map((r) => JSON.parse(JSON.stringify(r)));
         if (state.order) {
           const { column, ascending } = state.order;
           result = [...result].sort((a, b) => {
@@ -241,12 +245,14 @@ export class QueryBuilder implements PromiseLike<MockResult> {
   select(columns = '*', options?: { count?: 'exact' | 'planned'; head?: boolean }): QueryBuilder {
     const next = this.clone();
     // In supabase-js, `.insert(payload).select()` / `.update(payload).select()`
-    // configure the RETURNED columns of a write operation. Only set op='select'
-    // when this is a pure read (op is still the default 'select' with no payload).
+    // / `.delete().select()` configure the RETURNED columns of a write operation.
+    // Only set op='select' when this is a pure read (op is still the default
+    // 'select' with no payload).
     const isWriteOp =
       next.state.op === 'insert' ||
       next.state.op === 'update' ||
-      next.state.op === 'upsert';
+      next.state.op === 'upsert' ||
+      next.state.op === 'delete';
     if (!isWriteOp) {
       next.state.op = 'select';
     }

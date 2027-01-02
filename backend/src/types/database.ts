@@ -573,14 +573,14 @@ isOneToOne: false
                   ]
                 },"provider_verification_documents": {
                   Row: {
-                    "created_at": string,"document_type": string,"file_name": string,"file_path": string,"file_size_bytes": number,"id": string,"mime_type": string,"provider_id": string,"review_note": string | null,"reviewed_at": string | null,"reviewed_by": string | null,"status": string,"updated_at": string
+                    "checksum_sha256": string | null,"created_at": string,"document_type": string,"file_name": string,"file_path": string,"file_size_bytes": number,"id": string,"mime_type": string,"provider_id": string,"review_note": string | null,"reviewed_at": string | null,"reviewed_by": string | null,"status": string,"updated_at": string
                   }
                   ComputedFields: never
                   Insert: {
-                    "created_at"?: string,"document_type": string,"file_name": string,"file_path": string,"file_size_bytes": number,"id"?: string,"mime_type": string,"provider_id": string,"review_note"?: string | null,"reviewed_at"?: string | null,"reviewed_by"?: string | null,"status"?: string,"updated_at"?: string
+                    "checksum_sha256"?: string | null,"created_at"?: string,"document_type": string,"file_name": string,"file_path": string,"file_size_bytes": number,"id"?: string,"mime_type": string,"provider_id": string,"review_note"?: string | null,"reviewed_at"?: string | null,"reviewed_by"?: string | null,"status"?: string,"updated_at"?: string
                   }
                   Update: {
-                    "created_at"?: string,"document_type"?: string,"file_name"?: string,"file_path"?: string,"file_size_bytes"?: number,"id"?: string,"mime_type"?: string,"provider_id"?: string,"review_note"?: string | null,"reviewed_at"?: string | null,"reviewed_by"?: string | null,"status"?: string,"updated_at"?: string
+                    "checksum_sha256"?: string | null,"created_at"?: string,"document_type"?: string,"file_path"?: string,"file_name"?: string,"file_size_bytes"?: number,"id"?: string,"mime_type"?: string,"provider_id"?: string,"review_note"?: string | null,"reviewed_at"?: string | null,"reviewed_by"?: string | null,"status"?: string,"updated_at"?: string
                   }
                   Relationships: [
                     {

@@ -1,6 +1,7 @@
 import type { Request, Response, NextFunction, RequestHandler } from 'express';
 import { createUserClient } from '../shared/supabase.js';
 import { AuthenticationError, AuthorizationError } from '../shared/errors.js';
+import { setRequestUserId } from '../shared/requestContext.js';
 import { asyncHandler } from './errorHandler.js';
 
 export type UserRole = 'customer' | 'provider' | 'admin';
@@ -60,6 +61,7 @@ export const requireAuth: RequestHandler = asyncHandler(
       role: profile.role as UserRole,
       emailVerified: profile.email_verified,
     };
+    setRequestUserId(profile.id);
 
     next();
   },

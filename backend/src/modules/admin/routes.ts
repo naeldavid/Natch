@@ -151,6 +151,23 @@ router.get(
   }),
 );
 
+router.get(
+  '/providers/:id/verification/documents/:documentId/download',
+  validateParams(
+    z.object({ id: z.string().uuid(), documentId: z.string().uuid() }),
+  ),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const link = await adminService.getVerificationDocumentDownloadUrl(
+      getSupabaseAdmin(),
+      req.user!.id,
+      req.params.id,
+      req.params.documentId,
+      auditContext(req),
+    );
+    res.json({ data: link });
+  }),
+);
+
 router.post(
   '/providers/:id/verification/documents/:documentId',
   validateParams(

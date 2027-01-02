@@ -11,12 +11,20 @@
  * No push is ever claimed as delivered when it was not.
  */
 
+import fs from 'node:fs';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { Database } from '../../types/database.js';
 import { logger } from '../../shared/logger.js';
 import { config } from '../../config/index.js';
 import { NotFoundError, ValidationError, AuthorizationError, ConflictError } from '../../shared/errors.js';
 import type { Json } from '../../types/database.js';
+import { pushNotificationsTotal } from '../../shared/metrics.js';
+import {
+  ApnsClient,
+  parseApnsPrivateKey,
+  type ApnsCredentials,
+  type ApnsSendOutcome,
+} from './apns.js';
 
 type AdminClient = SupabaseClient<Database>;
 
@@ -71,11 +79,69 @@ export async function createNotification(
   void dispatchPush(supabase, input);
 }
 
-async function dispatchPush(
+let apnsClient: ApnsClient | null | undefined;
+let apnsSandboxWarningLogged = false;
+
+/** Build APNs credentials from configuration. Returns null when unconfigured/invalid. */
+export function loadApnsCredentials(): ApnsCredentials | null {
+  const apns = config.apns;
+  if (!apns.configured) return null;
+  if (!apns.keyId || !apns.teamId || !apns.bundleId) return null;
+
+  let pem: string | undefined;
+  try {
+    if (apns.authKeyP8) {
+      pem = apns.authKeyP8.replace(/\\n/g, '\n');
+    } else if (apns.authKeyPath) {
+      pem = fs.readFileSync(apns.authKeyPath, 'utf8');
+    }
+    if (!pem) return null;
+    parseApnsPrivateKey(pem);
+  } catch (error) {
+    logger.error(
+      { errorName: error instanceof Error ? error.name : 'APNsKeyError' },
+      'APNs credentials could not be loaded — push delivery disabled',
+    );
+    return null;
+  }
+
+  return {
+    keyId: apns.keyId,
+    teamId: apns.teamId,
+    bundleId: apns.bundleId,
+    privateKeyPem: pem,
+    useSandbox: apns.useSandbox,
+    timeoutMs: apns.requestTimeoutMs,
+  };
+}
+
+export function getApnsClient(): ApnsClient | null {
+  if (apnsClient !== undefined) return apnsClient;
+  const credentials = loadApnsCredentials();
+  if (!credentials) {
+    apnsClient = null;
+    return null;
+  }
+  if (config.isProduction && credentials.useSandbox && !apnsSandboxWarningLogged) {
+    apnsSandboxWarningLogged = true;
+    logger.warn('APNs sandbox host is enabled in production — set APNS_USE_SANDBOX=false for live devices');
+  }
+  apnsClient = new ApnsClient(credentials);
+  return apnsClient;
+}
+
+/** Test hook. Pass undefined to reset lazy creation. */
+export function setApnsClientForTests(client: ApnsClient | null | undefined): void {
+  apnsClient = client;
+}
+
+export async function dispatchPush(
   supabase: AdminClient,
   input: CreateNotificationInput,
 ): Promise<void> {
-  if (!config.apns.configured) {
+  const client = getApnsClient();
+  if (!client) {
+    pushNotificationsTotal.inc({ result: 'skipped' });
     logger.debug(
       { type: input.type, user: input.userId },
       'APNs not configured — skipping push (in-app notification stored)',
@@ -83,21 +149,84 @@ async function dispatchPush(
     return;
   }
 
-  const { data: tokens } = await supabase
+  const { data: tokens, error } = await supabase
     .from('push_tokens')
-    .select('token')
+    .select('id, token')
     .eq('user_id', input.userId);
 
+  if (error) {
+    logger.warn(
+      { type: input.type, errorName: error.code ?? 'query_error' },
+      'Failed to load push tokens',
+    );
+    return;
+  }
   if (!tokens || tokens.length === 0) return;
 
-  // APNs delivery requires an ES256-signed provider token and HTTP/2 — this
-  // is intentionally a documented integration point. When credentials ARE
-  // configured this is where delivery happens; failures are logged, never
-  // silently reported as delivered.
-  logger.info(
-    { user: input.userId, tokens: tokens.length, type: input.type },
-    'APNs configured: push delivery implementation pending credentials verification',
-  );
+  for (const row of tokens as Array<{ id: string; token: string }>) {
+    let outcome: ApnsSendOutcome;
+    try {
+      outcome = await client.send({
+        token: row.token,
+        title: input.titleFr,
+        body: input.bodyFr ?? '',
+        type: input.type,
+        data: input.data,
+      });
+    } catch (sendError) {
+      pushNotificationsTotal.inc({ result: 'failed' });
+      logger.warn(
+        {
+          userId: input.userId,
+          type: input.type,
+          errorName: sendError instanceof Error ? sendError.name : 'PushError',
+        },
+        'APNs send threw an unexpected error',
+      );
+      continue;
+    }
+
+    if (outcome.status === 'sent') {
+      pushNotificationsTotal.inc({ result: 'sent' });
+      logger.info(
+        { userId: input.userId, type: input.type },
+        'Push notification accepted by APNs',
+      );
+      continue;
+    }
+
+    if (outcome.status === 'invalid_token') {
+      pushNotificationsTotal.inc({ result: 'invalid_token' });
+      const { error: deleteError } = await supabase
+        .from('push_tokens')
+        .delete()
+        .eq('id', row.id)
+        .eq('user_id', input.userId);
+      logger.warn(
+        {
+          userId: input.userId,
+          type: input.type,
+          reason: outcome.reason,
+          deleteFailed: Boolean(deleteError),
+        },
+        'Invalid APNs device token removed',
+      );
+      continue;
+    }
+
+    pushNotificationsTotal.inc({ result: 'failed' });
+    logger.warn(
+      {
+        userId: input.userId,
+        type: input.type,
+        reason: outcome.reason,
+        statusCode: outcome.statusCode,
+        attempts: outcome.attempts,
+        retryable: outcome.retryable,
+      },
+      'APNs push delivery failed',
+    );
+  }
 }
 
 export interface NotificationListParams {

@@ -53,10 +53,48 @@ interface PayDunyaResponse {
   invoice?: {
     token?: string;
     status?: string;
-    amount_paid?: number;
+    amount_paid?: number | string;
     transactions?: Array<{ id?: string; status?: string }>;
   };
   [key: string]: unknown;
+}
+
+export interface PayDunyaCredentials {
+  masterKey?: string;
+  privateKey?: string;
+  publicKey?: string;
+  token?: string;
+}
+
+export interface PayDunyaProviderOptions {
+  credentials?: PayDunyaCredentials;
+  sandbox?: boolean;
+  timeoutMs?: number;
+  retryBaseDelayMs?: number;
+  maxReadAttempts?: number;
+  fetchImpl?: typeof fetch;
+}
+
+interface HttpResult {
+  ok: boolean;
+  status: number;
+  data: PayDunyaResponse | null;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+}
+
+function parseAmount(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
 }
 
 export class PayDunyaProvider implements PaymentProvider {
@@ -76,16 +114,39 @@ export class PayDunyaProvider implements PaymentProvider {
     webhooks: true,
   };
 
+  private readonly credentials: PayDunyaCredentials;
+  private readonly sandbox: boolean;
+  private readonly timeoutMs: number;
+  private readonly retryBaseDelayMs: number;
+  private readonly maxReadAttempts: number;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(options: PayDunyaProviderOptions = {}) {
+    const pd = config.payment.paydunya;
+    this.credentials = options.credentials ?? {
+      masterKey: pd.masterKey,
+      privateKey: pd.privateKey,
+      publicKey: pd.publicKey,
+      token: pd.token,
+    };
+    this.sandbox = options.sandbox ?? pd.sandbox;
+    this.timeoutMs = options.timeoutMs ?? pd.requestTimeoutMs;
+    this.retryBaseDelayMs = options.retryBaseDelayMs ?? 250;
+    this.maxReadAttempts = Math.max(1, options.maxReadAttempts ?? 3);
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  }
+
   private get baseUrl(): string {
-    return config.payment.paydunya.sandbox ? SANDBOX_BASE : PRODUCTION_BASE;
+    return this.sandbox ? SANDBOX_BASE : PRODUCTION_BASE;
   }
 
   get isConfigured(): boolean {
-    return config.payment.paydunya.configured;
+    const c = this.credentials;
+    return Boolean(c.masterKey && c.privateKey && c.publicKey && c.token);
   }
 
   private headers(): Record<string, string> {
-    const pd = config.payment.paydunya;
+    const pd = this.credentials;
     return {
       'Content-Type': 'application/json',
       'PayDunya-MASTER-KEY': pd.masterKey ?? '',
@@ -95,13 +156,71 @@ export class PayDunyaProvider implements PaymentProvider {
     };
   }
 
+  private async post(
+    path: string,
+    body: unknown | undefined,
+    options: { retryable: boolean },
+  ): Promise<HttpResult> {
+    const attempts = options.retryable ? this.maxReadAttempts : 1;
+    let lastFailure: unknown;
+
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), this.timeoutMs);
+      timeout.unref?.();
+      try {
+        const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+          method: 'POST',
+          headers: this.headers(),
+          body: body === undefined ? undefined : JSON.stringify(body),
+          signal: controller.signal,
+        });
+        const text = await response.text();
+        let data: PayDunyaResponse | null = null;
+        if (text) {
+          try {
+            const parsed = JSON.parse(text) as unknown;
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              data = parsed as PayDunyaResponse;
+            }
+          } catch {
+            data = null;
+          }
+        }
+        const retryableStatus = response.status === 429 || response.status >= 500;
+        if (retryableStatus && attempt < attempts) {
+          await sleep(this.retryBaseDelayMs * 2 ** (attempt - 1));
+          continue;
+        }
+        return { ok: response.ok, status: response.status, data };
+      } catch (error) {
+        lastFailure = error;
+        if (attempt < attempts) {
+          await sleep(this.retryBaseDelayMs * 2 ** (attempt - 1));
+          continue;
+        }
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+
+    logger.warn(
+      {
+        operation: path,
+        errorName: lastFailure instanceof Error ? lastFailure.name : 'NetworkError',
+      },
+      'PayDunya request failed',
+    );
+    throw new Error('PayDunya request failed');
+  }
+
   async createPayment(request: CreatePaymentRequest): Promise<CreatedPayment> {
     if (!this.isConfigured) {
       throw new Error('PayDunya adapter is not configured (missing credentials)');
     }
 
     const body = {
-      mode: config.payment.paydunya.sandbox ? 'test' : 'live',
+      mode: this.sandbox ? 'test' : 'live',
       invoice: {
         description: request.description,
         total_amount: request.amountXof,
@@ -133,24 +252,42 @@ export class PayDunyaProvider implements PaymentProvider {
       },
     };
 
-    const response = await fetch(`${this.baseUrl}/checkout-invoice/create`, {
-      method: 'POST',
-      headers: this.headers(),
-      body: JSON.stringify(body),
+    // Invoice creation is not retried automatically: a lost response could
+    // otherwise create duplicate hosted invoices (the backend idempotency
+    // guard remains the source of truth).
+    const result = await this.post('/checkout-invoice/create', body, {
+      retryable: false,
     });
+    const data = result.data;
 
-    const data = (await response.json()) as PayDunyaResponse;
-
-    if (!response.ok || data.response_code !== '00' || !data.invoice_url) {
-      logger.error({ status: response.status, data }, 'PayDunya invoice creation failed');
-      throw new Error(
-        `PayDunya invoice creation failed: ${data.response_text ?? response.statusText}`,
+    if (
+      !result.ok ||
+      !data ||
+      data.response_code !== '00' ||
+      typeof data.invoice_url !== 'string'
+    ) {
+      logger.error(
+        {
+          status: result.status,
+          responseCode: typeof data?.response_code === 'string' ? data.response_code : undefined,
+        },
+        'PayDunya invoice creation failed',
       );
+      throw new Error(`PayDunya invoice creation failed (HTTP ${result.status})`);
+    }
+
+    let invoiceUrl: URL;
+    try {
+      invoiceUrl = new URL(data.invoice_url);
+      if (!['https:', 'http:'].includes(invoiceUrl.protocol)) throw new Error('protocol');
+    } catch {
+      logger.error({ status: result.status }, 'PayDunya returned an invalid checkout URL');
+      throw new Error('PayDunya invoice creation failed: invalid checkout URL');
     }
 
     return {
-      providerReference: String(data.invoice?.token ?? data.invoice_url.split('/').pop() ?? ''),
-      checkoutUrl: data.invoice_url,
+      providerReference: String(data.invoice?.token ?? invoiceUrl.pathname.split('/').pop() ?? ''),
+      checkoutUrl: invoiceUrl.toString(),
       raw: data,
     };
   }
@@ -158,21 +295,30 @@ export class PayDunyaProvider implements PaymentProvider {
   /**
    * Re-confirm payment state with PayDunya. This is the authoritative source
    * for terminal statuses — webhooks alone are never trusted.
+   * The confirm endpoint is a read-only status check and is retried on
+   * transient network/5xx failures.
    */
   async getPaymentStatus(providerReference: string): Promise<PaymentStatusResult> {
     if (!this.isConfigured) {
       throw new Error('PayDunya adapter is not configured (missing credentials)');
     }
 
-    const response = await fetch(
-      `${this.baseUrl}/checkout-invoice/confirm/${encodeURIComponent(providerReference)}`,
-      { method: 'POST', headers: this.headers() },
+    const result = await this.post(
+      `/checkout-invoice/confirm/${encodeURIComponent(providerReference)}`,
+      undefined,
+      { retryable: true },
     );
+    const data = result.data;
 
-    const data = (await response.json()) as PayDunyaResponse;
-
-    if (!response.ok || data.response_code !== '00') {
-      return { status: 'unknown', raw: data };
+    if (!result.ok || !data || data.response_code !== '00') {
+      logger.warn(
+        {
+          status: result.status,
+          responseCode: typeof data?.response_code === 'string' ? data.response_code : undefined,
+        },
+        'PayDunya payment confirmation returned non-success',
+      );
+      return { status: 'unknown', raw: data ?? undefined };
     }
 
     const invoiceStatus = data.invoice?.status;
@@ -183,13 +329,15 @@ export class PayDunyaProvider implements PaymentProvider {
         return {
           status: 'succeeded',
           providerTransactionId: transactionId,
-          amountXof: data.invoice?.amount_paid,
+          amountXof: parseAmount(data.invoice?.amount_paid),
           raw: data,
         };
       case 'pending':
         return { status: 'pending', raw: data };
       case 'cancelled':
         return { status: 'cancelled', raw: data };
+      case 'failed':
+        return { status: 'failed', raw: data };
       default:
         return { status: 'unknown', raw: data };
     }
@@ -226,12 +374,14 @@ export class PayDunyaProvider implements PaymentProvider {
   }
 
   /**
-   * Verify + parse a PayDunya IPN notification.
+   * Parse an inbound PayDunya IPN payload.
    *
-   * PayDunya's IPN signature scheme could not be verified from the build
-   * environment. Therefore this method performs best-effort parsing and the
-   * caller MUST re-confirm the payment status via getPaymentStatus() before
-   * acting — a forged or replayed IPN can then never change financial state.
+   * The PayDunya IPN signature scheme could not be verified from the build
+   * environment, so no locally invented HMAC scheme is applied and the
+   * payload is never treated as proof of payment. The caller MUST re-confirm
+   * the invoice status via getPaymentStatus() before acting — a forged,
+   * replayed or tampered notification can therefore never change financial
+   * state.
    */
   async verifyWebhook(
     rawBody: string,
@@ -243,29 +393,25 @@ export class PayDunyaProvider implements PaymentProvider {
       if (contentType.includes('application/x-www-form-urlencoded')) {
         payload = Object.fromEntries(new URLSearchParams(rawBody).entries());
       } else {
-        payload = JSON.parse(rawBody) as Record<string, unknown>;
+        const parsed = JSON.parse(rawBody) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return { valid: false, reason: 'Webhook payload must be an object' };
+        }
+        payload = parsed as Record<string, unknown>;
       }
     } catch {
       return { valid: false, reason: 'Unparseable webhook payload' };
     }
 
-    // Best-effort signature check when PayDunya provides one.
-    const signature = headers['paydunya-signature'] ?? headers['x-signature'];
-    if (signature && config.payment.paydunya.privateKey) {
-      const { createHmac } = await import('node:crypto');
-      const expected = createHmac('sha256', config.payment.paydunya.privateKey)
-        .update(rawBody)
-        .digest('hex');
-      if (String(signature) !== expected) {
-        return { valid: false, reason: 'Signature mismatch' };
-      }
-    }
-
-    const invoice = (payload.invoice ?? payload) as Record<string, string>;
-    const reference = String(
-      invoice.token ?? invoice.invoice_token ?? payload.invoice_token ?? '',
+    const invoice = (
+      payload.invoice && typeof payload.invoice === 'object'
+        ? (payload.invoice as Record<string, unknown>)
+        : payload
     );
-    if (!reference) {
+    const rawReference =
+      invoice.token ?? invoice.invoice_token ?? payload.invoice_token ?? '';
+    const reference = typeof rawReference === 'string' ? rawReference.trim() : '';
+    if (!reference || reference.length > 200) {
       return { valid: false, reason: 'Missing invoice reference' };
     }
 

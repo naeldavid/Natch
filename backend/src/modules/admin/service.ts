@@ -19,6 +19,7 @@ import { createNotification } from '../notifications/service.js';
 import { MAX_COMMISSION_BPS } from '../payments/commission.js';
 import * as paymentsService from '../payments/service.js';
 import { writeAuditLog } from './audit.js';
+import { getAdminDocumentDownloadUrl } from '../providers/verificationDocuments.js';
 import { fetchAllPages } from './pagination.js';
 import type { Json } from '../../types/database.js';
 
@@ -420,6 +421,22 @@ export async function getProviderVerificationDetail(
     .order('created_at', { ascending: false });
 
   return { provider, documents: documents ?? [], history: history ?? [] };
+}
+
+export async function getVerificationDocumentDownloadUrl(
+  supabase: AdminClient,
+  actorId: string,
+  providerId: string,
+  documentId: string,
+  req: { ip?: string; userAgent?: string } = {},
+) {
+  return getAdminDocumentDownloadUrl(
+    supabase,
+    actorId,
+    providerId,
+    documentId,
+    { ip: req.ip, userAgent: req.userAgent },
+  );
 }
 
 export async function reviewVerificationDocument(

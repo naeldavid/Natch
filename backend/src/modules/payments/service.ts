@@ -46,6 +46,7 @@ import {
   isPaymentsEnabled,
 } from '../platform/config-service.js';
 import { createNotification } from '../notifications/service.js';
+import { paymentWebhookEventsTotal } from '../../shared/metrics.js';
 import type { Json } from '../../types/database.js';
 
 type AdminClient = SupabaseClient<Database>;
@@ -450,6 +451,7 @@ export async function handleProviderWebhook(
 
   const verification = await provider.verifyWebhook(rawBody, headers);
   if (!verification.valid || !verification.event?.providerReference) {
+    paymentWebhookEventsTotal.inc({ provider: provider.name, result: 'rejected' });
     logger.warn({ reason: verification.reason }, 'Rejected payment webhook');
     throw new ValidationError('Webhook rejété', { reason: verification.reason });
   }
@@ -463,12 +465,26 @@ export async function handleProviderWebhook(
     .maybeSingle();
 
   if (!payment) {
+    paymentWebhookEventsTotal.inc({ provider: provider.name, result: 'unknown_reference' });
     logger.warn({ reference }, 'Webhook for unknown payment reference');
     return { received: true, processed: 0, reason: 'unknown_reference' };
   }
 
   // NEVER trust the webhook payload: re-confirm with the provider API.
-  const statusResult = await provider.getPaymentStatus(reference);
+  let statusResult;
+  try {
+    statusResult = await provider.getPaymentStatus(reference);
+  } catch (error) {
+    paymentWebhookEventsTotal.inc({ provider: provider.name, result: 'error' });
+    logger.error(
+      {
+        paymentId: payment.id,
+        errorName: error instanceof Error ? error.name : 'ProviderError',
+      },
+      'Payment webhook re-confirmation failed',
+    );
+    throw error;
+  }
 
   switch (statusResult.status) {
     case 'succeeded':
@@ -478,6 +494,7 @@ export async function handleProviderWebhook(
         paidAt: statusResult.paidAt,
         source: 'webhook',
       });
+      paymentWebhookEventsTotal.inc({ provider: provider.name, result: 'processed' });
       return { received: true, processed: 1 };
     case 'failed':
     case 'cancelled':
@@ -485,8 +502,10 @@ export async function handleProviderWebhook(
         reason: statusResult.status === 'cancelled' ? 'cancelled' : 'failed',
         source: 'webhook',
       });
+      paymentWebhookEventsTotal.inc({ provider: provider.name, result: 'processed' });
       return { received: true, processed: 1 };
     default:
+      paymentWebhookEventsTotal.inc({ provider: provider.name, result: 'pending' });
       return { received: true, processed: 0, reason: 'status_not_terminal' };
   }
 }
