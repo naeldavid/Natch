@@ -33,6 +33,7 @@ export interface UserDto {
   role: 'customer' | 'provider' | 'admin';
   emailVerified: boolean;
   phoneVerified: boolean;
+  phone: string | null;
   firstName: string | null;
   lastName: string | null;
   avatarUrl: string | null;
@@ -120,6 +121,17 @@ export async function login(input: {
   const { data: authUser } = await supabase.auth.admin.getUserById(sessionUserId(session));
   if (!authUser?.user) {
     throw new AuthenticationError('Compte introuvable');
+  }
+
+  // Suspended/deactivated accounts must not receive a usable session.
+  const { data: account } = await supabase
+    .from('users')
+    .select('is_active')
+    .eq('id', authUser.user.id)
+    .maybeSingle();
+  if (account && account.is_active === false) {
+    await logout(session.accessToken).catch(() => undefined);
+    throw new AuthenticationError('Ce compte est suspendu');
   }
 
   // Admin bootstrap: emails listed in ADMIN_EMAILS are promoted to admin on
@@ -231,9 +243,14 @@ async function verifyAppleIdentityToken(
   }
   const [headerB64, payloadB64, signatureB64] = parts;
 
-  const header = JSON.parse(
-    Buffer.from(headerB64, 'base64url').toString('utf8'),
-  ) as { alg?: string; kid?: string };
+  let header: { alg?: string; kid?: string };
+  try {
+    header = JSON.parse(
+      Buffer.from(headerB64, 'base64url').toString('utf8'),
+    ) as { alg?: string; kid?: string };
+  } catch {
+    throw new AuthenticationError('Jeton Apple invalide');
+  }
 
   if (header.alg !== 'RS256' || !header.kid) {
     throw new AuthenticationError('Jeton Apple invalide (algorithme)');
@@ -251,20 +268,36 @@ async function verifyAppleIdentityToken(
     throw new AuthenticationError('Jeton Apple invalide (clé inconnue)');
   }
 
-  const publicKey = createPublicKey({
-    key: { kty: jwk.kty, n: jwk.n, e: jwk.e },
-    format: 'jwk',
-  });
+  let publicKey;
+  try {
+    publicKey = createPublicKey({
+      key: { kty: jwk.kty, n: jwk.n, e: jwk.e },
+      format: 'jwk',
+    });
+  } catch {
+    throw new AuthenticationError('Jeton Apple invalide (clé)');
+  }
 
   const verifier = createVerify('RSA-SHA256');
   verifier.update(`${headerB64}.${payloadB64}`);
-  if (!verifier.verify(publicKey, Buffer.from(signatureB64, 'base64url'))) {
+  let signatureValid = false;
+  try {
+    signatureValid = verifier.verify(publicKey, Buffer.from(signatureB64, 'base64url'));
+  } catch {
+    signatureValid = false;
+  }
+  if (!signatureValid) {
     throw new AuthenticationError('Signature Apple invalide');
   }
 
-  const claims = JSON.parse(
-    Buffer.from(payloadB64, 'base64url').toString('utf8'),
-  ) as AppleIdentityToken;
+  let claims: AppleIdentityToken;
+  try {
+    claims = JSON.parse(
+      Buffer.from(payloadB64, 'base64url').toString('utf8'),
+    ) as AppleIdentityToken;
+  } catch {
+    throw new AuthenticationError('Jeton Apple invalide');
+  }
 
   if (claims.iss !== APPLE_ISSUER) {
     throw new AuthenticationError('Jeton Apple : émetteur invalide');
@@ -298,18 +331,30 @@ export async function signInWithApple(input: {
   let userId = byApple?.id;
 
   if (!userId && claims.email) {
-    // 2. Existing account with the same email: link Apple id.
-    const { data: byEmail } = await supabase
-      .from('users')
-      .select('id')
-      .eq('email', claims.email)
-      .maybeSingle();
-    if (byEmail) {
-      userId = byEmail.id;
-      await supabase
+    // 2. Existing account with the same email: link Apple id only when Apple
+    // itself verified the email address; otherwise this would allow account
+    // takeover via an unverified email claim.
+    const emailVerified =
+      claims.email_verified === true || claims.email_verified === 'true';
+    if (emailVerified) {
+      const { data: byEmail } = await supabase
         .from('users')
-        .update({ apple_user_id: claims.sub })
-        .eq('id', userId);
+        .select('id, is_active, apple_user_id')
+        .eq('email', claims.email)
+        .maybeSingle();
+      if (byEmail) {
+        if (byEmail.is_active === false) {
+          throw new AuthenticationError('Ce compte est suspendu');
+        }
+        if (byEmail.apple_user_id && byEmail.apple_user_id !== claims.sub) {
+          throw new AuthenticationError('Ce compte est déjà lié à un autre compte Apple');
+        }
+        userId = byEmail.id;
+        await supabase
+          .from('users')
+          .update({ apple_user_id: claims.sub })
+          .eq('id', userId);
+      }
     }
   }
 
@@ -345,6 +390,15 @@ export async function signInWithApple(input: {
       first_name: input.fullName?.givenName ?? null,
       last_name: input.fullName?.familyName ?? null,
     });
+  }
+
+  const { data: targetUser } = await supabase
+    .from('users')
+    .select('is_active')
+    .eq('id', userId)
+    .maybeSingle();
+  if (targetUser && targetUser.is_active === false) {
+    throw new AuthenticationError('Ce compte est suspendu');
   }
 
   // Create a session for the user (admin-generated magic link → session).
@@ -472,7 +526,7 @@ export async function resendEmailVerification(accessToken: string): Promise<void
 export async function loadUserDto(supabase: AdminClient, userId: string): Promise<UserDto> {
   const { data: user } = await supabase
     .from('users')
-    .select('id, email, role, email_verified, phone_verified')
+    .select('id, email, role, email_verified, phone_verified, phone')
     .eq('id', userId)
     .maybeSingle();
 
@@ -497,6 +551,7 @@ export async function loadUserDto(supabase: AdminClient, userId: string): Promis
     role: user.role as 'customer' | 'provider' | 'admin',
     emailVerified: user.email_verified,
     phoneVerified: user.phone_verified,
+    phone: user.phone ?? null,
     firstName: profile?.first_name ?? null,
     lastName: profile?.last_name ?? null,
     avatarUrl: profile?.avatar_url ?? null,

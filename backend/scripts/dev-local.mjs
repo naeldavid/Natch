@@ -21,6 +21,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
+import { validateSeedTarget } from './seed-test-users.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 dotenv.config({ path: path.join(root, '.env') });
@@ -83,40 +84,85 @@ async function waitForPort(port, label, timeoutMs = 8000) {
   fail(`${label} did not start on port ${port}`);
 }
 
-function ensureDatabase() {
-  const exists = run('psql', [
-    '-h', '127.0.0.1', '-p', PG_PORT, '-d', 'postgres', '-tAc',
-    `select 1 from pg_database where datname = '${DB_NAME}'`,
-  ]).trim();
+export const MIGRATION_MARKERS = {
+  '0001_extensions_and_helpers.sql':
+    "select to_regprocedure('public.set_updated_at()') is not null",
+  '0002_users_and_profiles.sql': "select to_regclass('public.users') is not null",
+  '0003_providers.sql': "select to_regclass('public.provider_profiles') is not null",
+  '0004_catalog.sql': "select to_regclass('public.categories') is not null",
+  '0005_availability.sql': "select to_regclass('public.provider_availability') is not null",
+  '0006_bookings.sql': "select to_regclass('public.bookings') is not null",
+  '0007_financial.sql': "select to_regclass('public.payments') is not null",
+  '0008_reviews.sql': "select to_regclass('public.reviews') is not null",
+  '0009_messaging_notifications.sql': "select to_regclass('public.conversations') is not null",
+  '0010_admin_disputes.sql': "select to_regclass('public.disputes') is not null",
+  '0011_seed.sql':
+    "select exists(select 1 from public.platform_config where config_key = 'payments_enabled')",
+  '0012_integrity_fixes.sql':
+    "select to_regprocedure('public.create_payout_request(uuid,integer,text,text,uuid)') is not null " +
+    "and to_regclass('public.idx_payments_one_active_per_booking') is not null " +
+    "and to_regclass('public.idx_refunds_one_active_per_payment') is not null " +
+    "and to_regclass('public.idx_payouts_provider_idempotency') is not null " +
+    "and to_regclass('public.idx_disputes_one_active_per_booking') is not null " +
+    "and exists(select 1 from pg_trigger where tgname = 'trg_reviews_delete_provider_rating' and not tgisinternal)",
+  '0013_fix_available_slots.sql':
+    "select pg_get_functiondef('public.compute_available_slots(uuid,date,date)'::regprocedure) like '%make_interval(mins => n)%'",
+};
 
-  if (exists !== '1') {
-    run('createdb', ['-h', '127.0.0.1', '-p', PG_PORT, DB_NAME]);
+export function listMigrationFiles(migrationsDir) {
+  return fs
+    .readdirSync(migrationsDir)
+    .filter((f) => /^\d{4}_.*\.sql$/.test(f))
+    .sort();
+}
+
+/**
+ * Decide which migrations must be applied. Returns `{ baseline, pending }`.
+ * Legacy databases (created before schema_migrations existed) are baselined
+ * from per-migration markers. Non-contiguous legacy state is rejected.
+ */
+export function planMigrations(files, recordedVersions, markerResults) {
+  const recorded = new Set(recordedVersions ?? []);
+  if (recorded.size > 0) {
+    return {
+      baseline: [],
+      pending: files.filter((f) => !recorded.has(f)),
+    };
   }
 
-  const initialized = run('psql', [
-    '-h', '127.0.0.1', '-p', PG_PORT, '-d', DB_NAME, '-tAc',
-    "select to_regclass('public.categories') is not null",
-  ]).trim();
+  const markerFlags = files.map((f) => Boolean(markerResults?.[f]));
+  if (!markerFlags.some(Boolean)) {
+    return { baseline: [], pending: [...files] };
+  }
 
-  if (initialized !== 't') {
-    console.log('Applying migrations to local database…');
-    run('psql', [
-      '-h', '127.0.0.1', '-p', PG_PORT, '-d', DB_NAME, '-q', '-v', 'ON_ERROR_STOP=1',
-      '-f', path.join(root, 'supabase/tests/setup_auth_shim.sql'),
-    ]);
-    const migrationsDir = path.join(root, 'supabase/migrations');
-    const files = fs.readdirSync(migrationsDir).filter((f) => /^0.*\.sql$/.test(f)).sort();
-    for (const file of files) {
-      run('psql', [
-        '-h', '127.0.0.1', '-p', PG_PORT, '-d', DB_NAME, '-q', '-v', 'ON_ERROR_STOP=1',
-        '-f', path.join(migrationsDir, file),
-      ]);
+  let prefix = 0;
+  while (prefix < files.length && markerFlags[prefix]) prefix += 1;
+  for (let i = prefix; i < markerFlags.length; i += 1) {
+    if (markerFlags[i]) {
+      throw new Error(
+        `Inconsistent legacy migration state: "${files[i]}" appears applied but ` +
+          `"${files[prefix]}" does not. Reset the local database (drop and recreate) before continuing.`,
+      );
     }
   }
+  return {
+    baseline: files.slice(0, prefix),
+    pending: files.slice(prefix),
+  };
+}
 
-  run(
-    'psql',
-    ['-h', '127.0.0.1', '-p', PG_PORT, '-d', DB_NAME, '-q', '-v', 'ON_ERROR_STOP=1'],
+function psql(dbName, args, options = {}) {
+  return run('psql', ['-h', '127.0.0.1', '-p', PG_PORT, '-d', dbName, ...args], options);
+}
+
+function ensureRolesAndShim(dbName) {
+  run('psql', [
+    '-h', '127.0.0.1', '-p', PG_PORT, '-d', dbName, '-q', '-v', 'ON_ERROR_STOP=1',
+    '-f', path.join(root, 'supabase/tests/setup_auth_shim.sql'),
+  ]);
+  psql(
+    dbName,
+    ['-q', '-v', 'ON_ERROR_STOP=1'],
     {
       input: `
         do $$ begin
@@ -131,12 +177,152 @@ function ensureDatabase() {
         alter default privileges in schema public grant all on tables to service_role;
         alter default privileges in schema public grant all on sequences to service_role;
         alter default privileges in schema public grant execute on functions to service_role;
-        -- Auth users live in Supabase cloud; the local shim only needs matching UUIDs,
-        -- so the FK to auth.users is dropped for this Docker-free dev mode.
-        alter table public.users drop constraint if exists users_id_fkey;
       `,
     },
   );
+}
+
+function readMarker(dbName, sql) {
+  try {
+    const result = spawnSync(
+      'psql',
+      ['-h', '127.0.0.1', '-p', PG_PORT, '-d', dbName, '-tAc', sql],
+      { cwd: root, encoding: 'utf8' },
+    );
+    return result.status === 0 && result.stdout.trim() === 't';
+  } catch {
+    return false;
+  }
+}
+
+function ensureDatabase() {
+  const exists = run('psql', [
+    '-h', '127.0.0.1', '-p', PG_PORT, '-d', 'postgres', '-tAc',
+    `select 1 from pg_database where datname = '${DB_NAME}'`,
+  ]).trim();
+
+  if (exists !== '1') {
+    run('createdb', ['-h', '127.0.0.1', '-p', PG_PORT, DB_NAME]);
+  }
+
+  ensureRolesAndShim(DB_NAME);
+
+  psql(DB_NAME, [
+    '-q', '-v', 'ON_ERROR_STOP=1',
+    '-c',
+    `create table if not exists public.natch_schema_migrations (
+       version text primary key,
+       applied_at timestamptz not null default now()
+     );`,
+  ]);
+
+  const migrationsDir = path.join(root, 'supabase/migrations');
+  const files = listMigrationFiles(migrationsDir);
+  const recorded = psql(DB_NAME, [
+    '-tAc', 'select version from public.natch_schema_migrations order by version',
+  ])
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  let markers = {};
+  if (recorded.length === 0) {
+    for (const file of files) {
+      const markerSql = MIGRATION_MARKERS[file];
+      markers[file] = markerSql ? readMarker(DB_NAME, markerSql) : false;
+    }
+  }
+
+  const { baseline, pending } = planMigrations(files, recorded, markers);
+
+  if (baseline.length > 0) {
+    console.log(
+      `Existing local database detected — recording ${baseline.length} already-applied migration(s).`,
+    );
+    for (const file of baseline) {
+      psql(DB_NAME, [
+        '-q', '-v', 'ON_ERROR_STOP=1',
+        '-c', `insert into public.natch_schema_migrations(version) values ('${file}') on conflict do nothing`,
+      ]);
+    }
+  }
+
+  if (pending.length > 0) {
+    console.log(`Applying ${pending.length} pending migration(s) to local database…`);
+    for (const file of pending) {
+      console.log(`  → ${file}`);
+      run('psql', [
+        '-h', '127.0.0.1', '-p', PG_PORT, '-d', DB_NAME,
+        '-q', '-v', 'ON_ERROR_STOP=1', '--single-transaction',
+        '-f', path.join(migrationsDir, file),
+      ]);
+      psql(DB_NAME, [
+        '-q', '-v', 'ON_ERROR_STOP=1',
+        '-c', `insert into public.natch_schema_migrations(version) values ('${file}')`,
+      ]);
+    }
+  } else {
+    console.log('Local database schema is up to date.');
+  }
+
+  // Refresh grants after migrations and detach the FK to auth.users because
+  // remote auth users live in Supabase cloud, not in the local shim.
+  psql(DB_NAME, ['-q', '-v', 'ON_ERROR_STOP=1'], {
+    input: `
+      grant usage on schema public to anon, authenticated, service_role;
+      grant all on all tables in schema public to service_role;
+      grant all on all sequences in schema public to service_role;
+      grant execute on all functions in schema public to service_role;
+      alter default privileges in schema public grant all on tables to service_role;
+      alter default privileges in schema public grant all on sequences to service_role;
+      alter default privileges in schema public grant execute on functions to service_role;
+      alter table public.users drop constraint if exists users_id_fkey;
+    `,
+  });
+}
+
+export function buildSeedEnvironment(baseEnv, password) {
+  // Always validate the exact local target before enabling seeding.
+  validateSeedTarget({
+    url: LOCAL_SUPABASE_URL,
+    allowSeed: 'true',
+    nodeEnv: baseEnv.NODE_ENV,
+    remoteDev: false,
+    remoteHosts: '',
+    serviceKey: baseEnv.SUPABASE_SERVICE_ROLE_KEY,
+    testPassword: password,
+  });
+  return {
+    ...baseEnv,
+    SUPABASE_URL: LOCAL_SUPABASE_URL,
+    ALLOW_SEED: 'true',
+    TEST_USER_PASSWORD: password,
+  };
+}
+
+export function validateLauncherEnvironment(env = process.env) {
+  const nodeEnv = String(env.NODE_ENV ?? '').toLowerCase();
+  if (nodeEnv === 'production' || nodeEnv === 'prod') {
+    throw new Error('dev:local refuses to run with NODE_ENV=production.');
+  }
+  if (!env.SUPABASE_REMOTE_URL) {
+    throw new Error('SUPABASE_REMOTE_URL is missing in backend/.env');
+  }
+  if (!env.SUPABASE_JWT_SECRET) {
+    throw new Error('SUPABASE_JWT_SECRET is missing in backend/.env');
+  }
+  if (!env.TEST_USER_PASSWORD) {
+    throw new Error('TEST_USER_PASSWORD must be set in backend/.env for local development seeding.');
+  }
+  validateSeedTarget({
+    url: LOCAL_SUPABASE_URL,
+    allowSeed: 'true',
+    nodeEnv,
+    remoteDev: false,
+    remoteHosts: '',
+    serviceKey: env.SUPABASE_SERVICE_ROLE_KEY,
+    testPassword: env.TEST_USER_PASSWORD,
+  });
 }
 
 const owned = [];
@@ -204,11 +390,10 @@ async function waitForBackend(port, child) {
 }
 
 async function main() {
-  if (!process.env.SUPABASE_REMOTE_URL) {
-    fail('SUPABASE_REMOTE_URL is missing in backend/.env');
-  }
-  if (!process.env.SUPABASE_JWT_SECRET) {
-    fail('SUPABASE_JWT_SECRET is missing in backend/.env');
+  try {
+    validateLauncherEnvironment(process.env);
+  } catch (error) {
+    fail(error.message);
   }
 
   for (const bin of ['psql', 'createdb', 'postgrest']) {
@@ -251,8 +436,12 @@ async function main() {
   }
 
   // Seed/refresh the test accounts against the local public schema + cloud auth.
+  // The seed script requires explicit opt-in (ALLOW_SEED) and a password; we
+  // only pass the flag after validating the exact loopback target above.
+  const password = process.env.TEST_USER_PASSWORD;
+  const seedEnv = buildSeedEnvironment(process.env, password);
   run(process.execPath, [path.join(root, 'scripts/seed-test-users.mjs')], {
-    env: { ...process.env, SUPABASE_URL: LOCAL_SUPABASE_URL },
+    env: seedEnv,
     stdio: 'inherit',
   });
 
@@ -263,4 +452,8 @@ async function main() {
   backend.on('exit', (code) => shutdown(code ?? 0));
 }
 
-main().catch((error) => fail(error.message));
+const isEntryPoint =
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isEntryPoint) {
+  main().catch((error) => fail(error.message));
+}

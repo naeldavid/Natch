@@ -18,6 +18,10 @@ struct APIRequest {
     var query: [URLQueryItem]?
     var body: (any Encodable)?
     var requiresAuth: Bool = true
+    /// Attach a bearer token when the session has one, without requiring it
+    /// and without refreshing/401-retry semantics (public endpoints with
+    /// owner-only extensions, such as service detail for drafts).
+    var attachAuthIfAvailable: Bool = false
     /// When true, a stable `Idempotency-Key` header is generated/reused.
     var idempotent: Bool = false
     var idempotencyKey: String?
@@ -28,6 +32,7 @@ struct APIRequest {
         query: [URLQueryItem]? = nil,
         body: (any Encodable)? = nil,
         requiresAuth: Bool = true,
+        attachAuthIfAvailable: Bool = false,
         idempotent: Bool = false,
         idempotencyKey: String? = nil
     ) {
@@ -36,6 +41,7 @@ struct APIRequest {
         self.query = query
         self.body = body
         self.requiresAuth = requiresAuth
+        self.attachAuthIfAvailable = attachAuthIfAvailable
         self.idempotent = idempotent
         self.idempotencyKey = idempotencyKey
     }
@@ -89,6 +95,9 @@ final class APIClient: APIClientProtocol, @unchecked Sendable {
     private var accessToken: String?
     /// Single-flight refresh task to avoid parallel refresh storms.
     private var refreshTask: Task<String, Error>?
+    /// Identity of the current refresh task so a stale task's deferred
+    /// cleanup can never clear a newer refresh task.
+    private var refreshTaskID: UUID?
     /// Notifies the app layer that the session is unrecoverable (logout).
     var onUnauthenticated: (@Sendable () -> Void)?
 
@@ -158,6 +167,7 @@ final class APIClient: APIClientProtocol, @unchecked Sendable {
         lock.lock()
         accessToken = nil
         refreshTask = nil
+        refreshTaskID = nil
         lock.unlock()
         keychain.clearTokens()
     }
@@ -176,6 +186,11 @@ final class APIClient: APIClientProtocol, @unchecked Sendable {
         if request.requiresAuth {
             let token = try await validAccessToken()
             urlRequest.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        } else if request.attachAuthIfAvailable {
+            let token = keychain.getAccessToken()
+            if let token, !isTokenExpired(token) {
+                urlRequest.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            }
         }
 
         let (data, response): (Data, HTTPURLResponse)
@@ -315,63 +330,63 @@ final class APIClient: APIClientProtocol, @unchecked Sendable {
     }
 
     private func refreshAccessToken() async throws -> String {
-        // Coalesce concurrent refreshes.
-        let existing = lock.withLock { refreshTask }
-        if let existing {
-            return try await existing.value
+        // Coalesce concurrent refreshes. Task lookup and creation happen in
+        // one critical section: checking then releasing the lock before
+        // storing the task lets two callers both start a refresh.
+        let task: Task<String, Error> = lock.withLock {
+            if let existing = refreshTask {
+                return existing
+            }
+            let id = UUID()
+            let created = Task<String, Error> { [weak self] () async throws -> String in
+                guard let self else { throw APIError.network(URLError(.unknown)) }
+                defer {
+                    self.lock.withLock {
+                        if self.refreshTaskID == id {
+                            self.refreshTask = nil
+                            self.refreshTaskID = nil
+                        }
+                    }
+                }
+                guard let refreshToken = self.keychain.getRefreshToken() else {
+                    throw APIError(code: "UNAUTHENTICATED", message: "Session expirée.", statusCode: 401, details: nil)
+                }
+
+                struct RefreshRequest: Encodable { let refreshToken: String }
+                struct RefreshData: Decodable { let session: Session }
+                struct Session: Decodable {
+                    let accessToken: String
+                    let refreshToken: String?
+                    let expiresIn: Int?
+                }
+
+                // The refresh call must not itself trigger a refresh/retry loop.
+                let request = APIRequest(
+                    "auth/refresh",
+                    .post,
+                    body: RefreshRequest(refreshToken: refreshToken),
+                    requiresAuth: false
+                )
+                let data = try await self.executeNoRetry(request)
+
+                let decoded: RefreshData
+                do {
+                    decoded = try self.decoder.decode(Envelope<RefreshData>.self, from: data).data
+                } catch {
+                    throw APIError(code: "UNAUTHENTICATED", message: "Session expirée.", statusCode: 401, details: nil)
+                }
+
+                self.updateSession(
+                    accessToken: decoded.session.accessToken,
+                    refreshToken: decoded.session.refreshToken
+                )
+                return decoded.session.accessToken
+            }
+            refreshTask = created
+            refreshTaskID = id
+            return created
         }
-
-        let task = Task<String, Error> { [weak self] () async throws -> String in
-            guard let self else { throw APIError.network(URLError(.unknown)) }
-            guard let refreshToken = self.keychain.getRefreshToken() else {
-                throw APIError(code: "UNAUTHENTICATED", message: "Session expirée.", statusCode: 401, details: nil)
-            }
-
-            struct RefreshRequest: Encodable { let refreshToken: String }
-            struct RefreshData: Decodable { let session: Session }
-            struct Session: Decodable {
-                let accessToken: String
-                let refreshToken: String?
-                let expiresIn: Int?
-            }
-
-            // The refresh call must not itself trigger a refresh/retry loop.
-            let request = APIRequest(
-                "auth/refresh",
-                .post,
-                body: RefreshRequest(refreshToken: refreshToken),
-                requiresAuth: false
-            )
-            let data: Data
-            do {
-                data = try await self.executeNoRetry(request)
-            } catch {
-                throw error
-            }
-
-            let decoded: RefreshData
-            do {
-                decoded = try self.decoder.decode(Envelope<RefreshData>.self, from: data).data
-            } catch {
-                throw APIError(code: "UNAUTHENTICATED", message: "Session expirée.", statusCode: 401, details: nil)
-            }
-
-            self.updateSession(
-                accessToken: decoded.session.accessToken,
-                refreshToken: decoded.session.refreshToken
-            )
-            return decoded.session.accessToken
-        }
-
-        lock.withLock { refreshTask = task }
-        do {
-            let token = try await task.value
-            lock.withLock { refreshTask = nil }
-            return token
-        } catch {
-            lock.withLock { refreshTask = nil }
-            throw error
-        }
+        return try await task.value
     }
 
     /// Execute without the 401-refresh-retry path (used by the refresher).

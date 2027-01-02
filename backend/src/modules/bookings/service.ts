@@ -137,6 +137,15 @@ export async function createBooking(
     if (message.includes('PACKAGE_NOT_AVAILABLE')) {
       throw new ValidationError('Option invalide pour ce service');
     }
+    if (message.includes('ADDON_NOT_AVAILABLE')) {
+      throw new ValidationError('Option supplémentaire invalide pour ce service');
+    }
+    if (message.includes('BOOKING_IN_PAST')) {
+      throw new ValidationError('La réservation doit être dans le futur');
+    }
+    if (message.includes('IDEMPOTENCY_KEY_CONFLICT')) {
+      throw new ConflictError('Clé d\'idempotence déjà utilisée pour une autre réservation');
+    }
     throw new ValidationError('Échec de la création de la réservation', {
       detail: message.slice(0, 200),
     });
@@ -184,10 +193,11 @@ export async function listBookings(
 ) {
   const limit = Math.min(params.limit ?? 20, 50);
 
+  // Cursor pagination is based on created_at, so ordering must use the same
+  // key for every role (otherwise pages skip/duplicate rows).
   let query = supabase
     .from('bookings')
     .select(BOOKING_LIST_SELECT)
-    .order('scheduled_start_at', { ascending: params.role === 'provider' })
     .order('created_at', { ascending: false })
     .limit(limit + 1);
 
@@ -341,7 +351,8 @@ export async function getBookingDetail(
        ),
        payment:payments (
          id, status, amount_xof, payment_url, expires_at, paid_at,
-         commission_amount_xof, provider_amount_xof, refunded_amount_xof
+         commission_amount_xof, provider_amount_xof, refunded_amount_xof,
+         created_at
        ),
        status_history:booking_status_history (
          id, from_status, to_status, changed_by_role, reason, created_at
@@ -374,7 +385,29 @@ export async function getBookingDetail(
 
   const service = extractOne(data.service);
   const provider = extractOne(data.provider_profile);
-  const payment = extractOne(data.payment);
+
+  // Embedded one-to-many relations are unordered by default. Select the
+  // authoritative successful/refunded payment if present, else the latest
+  // attempt, and sort status history chronologically.
+  const rawPayments = Array.isArray(data.payment)
+    ? (data.payment as Array<Record<string, unknown>>)
+    : data.payment
+      ? [data.payment as Record<string, unknown>]
+      : [];
+  const settledStatuses = new Set(['succeeded', 'partially_refunded', 'refunded']);
+  const payment = [...rawPayments].sort((a, b) => {
+    const aSettled = settledStatuses.has(String(a.status)) ? 1 : 0;
+    const bSettled = settledStatuses.has(String(b.status)) ? 1 : 0;
+    if (aSettled !== bSettled) return bSettled - aSettled;
+    return String(b.created_at ?? '').localeCompare(String(a.created_at ?? ''));
+  })[0] ?? null;
+
+  const rawHistory = Array.isArray(data.status_history)
+    ? (data.status_history as Array<Record<string, unknown>>)
+    : [];
+  const statusHistory = [...rawHistory].sort((a, b) =>
+    String(a.created_at ?? '').localeCompare(String(b.created_at ?? '')),
+  );
 
   return {
     id: data.id,
@@ -441,7 +474,7 @@ export async function getBookingDetail(
           refundedAmountXof: payment.refunded_amount_xof,
         }
       : null,
-    statusHistory: (data.status_history ?? []) as Array<{
+    statusHistory: statusHistory as Array<{
       id: string;
       from_status: string | null;
       to_status: string;
@@ -560,13 +593,14 @@ export async function acceptBooking(
   const expiryMinutes = await getPaymentExpiryMinutes(supabase);
   const paymentExpiresAt = new Date(Date.now() + expiryMinutes * 60_000).toISOString();
 
-  const { error } = await supabase
+  const { data: updated, error } = await supabase
     .from('bookings')
     .update({ status: 'accepted', accepted_at: new Date().toISOString(), payment_expires_at: paymentExpiresAt })
     .eq('id', bookingId)
-    .eq('status', 'pending');
+    .eq('status', 'pending')
+    .select('id');
 
-  if (error) {
+  if (error || !updated || updated.length === 0) {
     throw new ConflictError('Cette réservation a déjà été traitée');
   }
 
@@ -598,7 +632,7 @@ export async function rejectBooking(
   const booking = await loadBookingForTransition(supabase, bookingId, ['pending']);
   await assertProviderOwnership(supabase, booking.provider_id, userId);
 
-  const { error } = await supabase
+  const { data: updated, error } = await supabase
     .from('bookings')
     .update({
       status: 'rejected',
@@ -606,9 +640,10 @@ export async function rejectBooking(
       cancelled_at: new Date().toISOString(),
     })
     .eq('id', bookingId)
-    .eq('status', 'pending');
+    .eq('status', 'pending')
+    .select('id');
 
-  if (error) {
+  if (error || !updated || updated.length === 0) {
     throw new ConflictError('Cette réservation a déjà été traitée');
   }
 
@@ -672,9 +707,32 @@ export async function cancelBooking(
     throw new ConflictError('Cette réservation ne peut plus être annulée');
   }
 
-  // Cancel first (conditional), then handle refunds. For a full automated
-  // refund, finalizeRefund moves the booking cancelled -> refunded.
-  const { error } = await supabase
+  // Customer cancellation of a confirmed (paid) booking is only free before
+  // the cancellation window. After the window the customer must use the
+  // dispute flow instead of cancelling without any refund path.
+  let refundReason: 'customer_request' | 'provider_cancelled' | 'admin_action' | null = null;
+  if (bookingRow.status === 'confirmed') {
+    if (actorRole === 'customer') {
+      const windowHours = await getCancellationWindowHours(supabase);
+      const startsAt = new Date(bookingRow.scheduled_start_at).getTime();
+      const deadline = startsAt - windowHours * 3600 * 1000;
+      if (Date.now() > deadline) {
+        throw new ConflictError(
+          'Le délai d\'annulation gratuite est dépassé. Ouvrez un litige pour demander un remboursement.',
+        );
+      }
+      refundReason = 'customer_request';
+    } else if (actorRole === 'provider') {
+      refundReason = 'provider_cancelled';
+    } else {
+      refundReason = 'admin_action';
+    }
+  }
+
+  // Cancel first (conditional on the statuses allowed for this actor), then
+  // handle refunds. For an automated full refund, finalizeRefund moves the
+  // booking cancelled -> refunded.
+  const { data: updated, error } = await supabase
     .from('bookings')
     .update({
       status: 'cancelled',
@@ -683,9 +741,10 @@ export async function cancelBooking(
       cancellation_reason: params.reason ?? null,
     })
     .eq('id', bookingId)
-    .in('status', ['pending', 'accepted', 'confirmed', 'in_progress']);
+    .in('status', cancellableStatuses)
+    .select('id');
 
-  if (error) {
+  if (error || !updated || updated.length === 0) {
     throw new ConflictError('Cette réservation a déjà été modifiée');
   }
 
@@ -698,32 +757,29 @@ export async function cancelBooking(
     reason: params.reason ?? null,
   });
 
-  // Refund policy for confirmed bookings cancelled by the customer:
-  //  - free cancellation before the cancellation window → full refund
-  //  - after the window → no automatic refund (dispute path)
+  // Refund policy for paid bookings:
+  //  - customer before the window → full refund (customer_request)
+  //  - provider cancels a paid booking → full refund (provider_cancelled)
+  //  - admin cancels a paid booking → full refund (admin_action)
   let refundInitiated = false;
-  if (actorRole === 'customer' && bookingRow.status === 'confirmed') {
-    const windowHours = await getCancellationWindowHours(supabase);
-    const startsAt = new Date(bookingRow.scheduled_start_at).getTime();
-    const freeCancellationDeadline = startsAt - windowHours * 3600 * 1000;
+  if (refundReason) {
+    const { data: payment } = await supabase
+      .from('payments')
+      .select('id, status')
+      .eq('booking_id', bookingId)
+      .in('status', ['succeeded', 'partially_refunded'])
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
 
-    if (Date.now() <= freeCancellationDeadline) {
-      const { data: payment } = await supabase
-        .from('payments')
-        .select('id, status')
-        .eq('booking_id', bookingId)
-        .eq('status', 'succeeded')
-        .maybeSingle();
-
-      if (payment) {
-        await requestRefund(supabase, {
-          userId,
-          isAdmin: false,
-          paymentId: payment.id,
-          reason: 'customer_request',
-        });
-        refundInitiated = true;
-      }
+    if (payment) {
+      await requestRefund(supabase, {
+        userId,
+        isAdmin: actorRole === 'admin',
+        paymentId: payment.id,
+        reason: refundReason,
+      });
+      refundInitiated = true;
     }
   }
 
@@ -753,13 +809,14 @@ export async function startBooking(
   const booking = await loadBookingForTransition(supabase, bookingId, ['confirmed']);
   await assertProviderOwnership(supabase, booking.provider_id, userId);
 
-  const { error } = await supabase
+  const { data: updated, error } = await supabase
     .from('bookings')
     .update({ status: 'in_progress', actual_start_at: new Date().toISOString() })
     .eq('id', bookingId)
-    .eq('status', 'confirmed');
+    .eq('status', 'confirmed')
+    .select('id');
 
-  if (error) {
+  if (error || !updated || updated.length === 0) {
     throw new ConflictError('Cette réservation a déjà été modifiée');
   }
 
@@ -790,13 +847,14 @@ export async function completeBooking(
   const booking = await loadBookingForTransition(supabase, bookingId, ['in_progress']);
   await assertProviderOwnership(supabase, booking.provider_id, userId);
 
-  const { error } = await supabase
+  const { data: updated, error } = await supabase
     .from('bookings')
     .update({ status: 'completed', actual_end_at: new Date().toISOString(), completed_at: new Date().toISOString() })
     .eq('id', bookingId)
-    .eq('status', 'in_progress');
+    .eq('status', 'in_progress')
+    .select('id');
 
-  if (error) {
+  if (error || !updated || updated.length === 0) {
     throw new ConflictError('Cette réservation a déjà été modifiée');
   }
 
@@ -865,9 +923,13 @@ export async function openDispute(
     .from('payments')
     .select('id')
     .eq('booking_id', bookingId)
-    .eq('status', 'succeeded')
+    .in('status', ['succeeded', 'partially_refunded'])
+    .order('created_at', { ascending: false })
+    .limit(1)
     .maybeSingle();
 
+  // The partial unique index on active disputes per booking is the final
+  // arbiter under concurrency; map its unique violation to a conflict.
   const { data: dispute, error } = await supabase
     .from('disputes')
     .insert({
@@ -883,14 +945,24 @@ export async function openDispute(
     .single();
 
   if (error || !dispute) {
+    if (error?.code === '23505') {
+      throw new ConflictError('Un litige est déjà ouvert pour cette réservation');
+    }
     throw new ValidationError('Échec de l\'ouverture du litige');
   }
 
-  await supabase
+  const { data: updatedBooking, error: updateError } = await supabase
     .from('bookings')
     .update({ status: 'disputed' })
     .eq('id', bookingId)
-    .in('status', ['confirmed', 'in_progress', 'completed']);
+    .in('status', ['confirmed', 'in_progress', 'completed'])
+    .select('id');
+
+  if (updateError || !updatedBooking || updatedBooking.length === 0) {
+    // Roll back the dispute row so the booking does not lose its real state.
+    await supabase.from('disputes').delete().eq('id', dispute.id);
+    throw new ConflictError('Cette réservation a été modifiée ; impossible d\'ouvrir le litige');
+  }
 
   await recordTransition(supabase, {
     bookingId,

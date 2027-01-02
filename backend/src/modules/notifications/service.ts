@@ -15,7 +15,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import type { Database } from '../../types/database.js';
 import { logger } from '../../shared/logger.js';
 import { config } from '../../config/index.js';
-import { NotFoundError, ValidationError, AuthorizationError } from '../../shared/errors.js';
+import { NotFoundError, ValidationError, AuthorizationError, ConflictError } from '../../shared/errors.js';
 import type { Json } from '../../types/database.js';
 
 type AdminClient = SupabaseClient<Database>;
@@ -205,11 +205,44 @@ export async function registerPushToken(
   token: string,
   platform: 'ios' | 'web' = 'ios',
 ): Promise<void> {
-  const { error } = await supabase.from('push_tokens').upsert(
-    { user_id: userId, token, platform },
-    { onConflict: 'token' },
-  );
+  const { data: existing } = await supabase
+    .from('push_tokens')
+    .select('id, user_id')
+    .eq('token', token)
+    .maybeSingle();
+
+  if (existing) {
+    // Never silently reassign a token that belongs to another account.
+    if (existing.user_id !== userId) {
+      throw new ConflictError('Ce jeton de notification appartient déjà à un autre compte');
+    }
+    const { error } = await supabase
+      .from('push_tokens')
+      .update({ platform, updated_at: new Date().toISOString() })
+      .eq('id', existing.id);
+    if (error) {
+      throw new ValidationError('Failed to register push token');
+    }
+    return;
+  }
+
+  const { error } = await supabase.from('push_tokens').insert({
+    user_id: userId,
+    token,
+    platform,
+  });
   if (error) {
+    if (error.code === '23505') {
+      const { data: raced } = await supabase
+        .from('push_tokens')
+        .select('user_id')
+        .eq('token', token)
+        .maybeSingle();
+      if (raced && raced.user_id !== userId) {
+        throw new ConflictError('Ce jeton de notification appartient déjà à un autre compte');
+      }
+      return;
+    }
     throw new ValidationError('Failed to register push token');
   }
 }

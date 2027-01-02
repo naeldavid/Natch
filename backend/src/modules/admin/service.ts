@@ -19,6 +19,7 @@ import { createNotification } from '../notifications/service.js';
 import { MAX_COMMISSION_BPS } from '../payments/commission.js';
 import * as paymentsService from '../payments/service.js';
 import { writeAuditLog } from './audit.js';
+import { fetchAllPages } from './pagination.js';
 import type { Json } from '../../types/database.js';
 
 type AdminClient = SupabaseClient<Database>;
@@ -39,8 +40,8 @@ export async function getOverview(supabase: AdminClient) {
     completedBookings,
     cancelledBookings,
     disputedBookings,
-    succeededPaymentsRes,
-    pendingPayoutsRes,
+    succeededPayments,
+    pendingPayouts,
     openDisputes,
   ] = await Promise.all([
     supabase.from('users').select('id', { count: 'exact', head: true }).eq('role', 'customer'),
@@ -53,13 +54,22 @@ export async function getOverview(supabase: AdminClient) {
     supabase.from('bookings').select('id', { count: 'exact', head: true }).eq('status', 'completed'),
     supabase.from('bookings').select('id', { count: 'exact', head: true }).in('status', ['cancelled', 'rejected']),
     supabase.from('bookings').select('id', { count: 'exact', head: true }).eq('status', 'disputed'),
-    supabase.from('payments').select('amount_xof, commission_amount_xof, provider_amount_xof').in('status', ['succeeded', 'partially_refunded', 'refunded']).limit(1000),
-    supabase.from('payouts').select('amount_xof').in('status', ['pending', 'processing']),
+    fetchAllPages(() =>
+      supabase
+        .from('payments')
+        .select('id, amount_xof, commission_amount_xof, provider_amount_xof')
+        .in('status', ['succeeded', 'partially_refunded', 'refunded'])
+        .order('id', { ascending: true }),
+    ),
+    fetchAllPages(() =>
+      supabase
+        .from('payouts')
+        .select('id, amount_xof')
+        .in('status', ['pending', 'processing'])
+        .order('id', { ascending: true }),
+    ),
     supabase.from('disputes').select('id', { count: 'exact', head: true }).in('status', ['open', 'under_review']),
   ]);
-
-  const succeededPayments = succeededPaymentsRes.data ?? [];
-  const pendingPayouts = pendingPayoutsRes.data ?? [];
 
   let transactionVolume = 0;
   let commissionRevenue = 0;
@@ -219,20 +229,32 @@ export async function suspendUser(
   }
 
   const before: Json = { is_active: true };
-  await supabase
+  const { data: suspendedRows, error: suspendError } = await supabase
     .from('users')
     .update({
       is_active: false,
       suspended_at: new Date().toISOString(),
       suspended_reason: reason,
     })
-    .eq('id', userId);
+    .eq('id', userId)
+    .eq('is_active', true)
+    .select('id');
+
+  if (suspendError) {
+    throw new ValidationError('Échec de la suspension du compte');
+  }
+  if (!suspendedRows || suspendedRows.length === 0) {
+    throw new ConflictError('Ce compte a déjà été modifié');
+  }
 
   // Deactivate provider presence if any.
-  await supabase
+  const { error: providerError } = await supabase
     .from('provider_profiles')
     .update({ is_available: false })
     .eq('user_id', userId);
+  if (providerError) {
+    throw new ValidationError('Échec de la désactivation du prestataire');
+  }
 
   await writeAuditLog(supabase, {
     actorId: actor.id,
@@ -274,10 +296,19 @@ export async function reactivateUser(
     throw new ConflictError('Ce compte est déjà actif');
   }
 
-  await supabase
+  const { data: reactivatedRows, error: reactivateError } = await supabase
     .from('users')
     .update({ is_active: true, suspended_at: null, suspended_reason: null })
-    .eq('id', userId);
+    .eq('id', userId)
+    .eq('is_active', false)
+    .select('id');
+
+  if (reactivateError) {
+    throw new ValidationError('Échec de la réactivation du compte');
+  }
+  if (!reactivatedRows || reactivatedRows.length === 0) {
+    throw new ConflictError('Ce compte a déjà été modifié');
+  }
 
   await writeAuditLog(supabase, {
     actorId: actor.id,
@@ -394,24 +425,26 @@ export async function getProviderVerificationDetail(
 export async function reviewVerificationDocument(
   supabase: AdminClient,
   actor: { id: string },
+  providerId: string,
   documentId: string,
   decision: 'approved' | 'rejected',
-  note?: string,
+  note: string | undefined,
+  req: { ip?: string; userAgent?: string } = {},
 ) {
   const { data: document } = await supabase
     .from('provider_verification_documents')
-    .select('id, status')
+    .select('id, provider_id, status')
     .eq('id', documentId)
     .maybeSingle();
 
-  if (!document) {
+  if (!document || document.provider_id !== providerId) {
     throw new NotFoundError('Document', documentId);
   }
   if (document.status !== 'pending') {
     throw new ConflictError('Ce document a déjà été examiné');
   }
 
-  await supabase
+  const { data: updated, error } = await supabase
     .from('provider_verification_documents')
     .update({
       status: decision,
@@ -419,7 +452,29 @@ export async function reviewVerificationDocument(
       reviewed_by: actor.id,
       review_note: note ?? null,
     })
-    .eq('id', documentId);
+    .eq('id', documentId)
+    .eq('provider_id', providerId)
+    .eq('status', 'pending')
+    .select('id');
+
+  if (error) {
+    throw new ValidationError('Échec de la mise à jour du document');
+  }
+  if (!updated || updated.length === 0) {
+    throw new ConflictError('Ce document a déjà été examiné');
+  }
+
+  await writeAuditLog(supabase, {
+    actorId: actor.id,
+    actorRole: 'admin',
+    action: `provider.document_${decision}`,
+    resourceType: 'provider_verification_document',
+    resourceId: documentId,
+    beforeValues: { status: 'pending', provider_id: providerId },
+    afterValues: { status: decision, review_note: note ?? null, provider_id: providerId },
+    ipAddress: req.ip,
+    userAgent: req.userAgent,
+  });
 }
 
 export async function decideVerification(
@@ -462,23 +517,54 @@ export async function decideVerification(
       toStatus = 'unverified';
       break;
     case 'suspend':
+      if (fromStatus === 'suspended') {
+        throw new ConflictError('Ce prestataire est déjà suspendu');
+      }
       toStatus = 'suspended';
       break;
     default:
       throw new ValidationError('Décision invalide');
   }
 
-  const { error } = await supabase
+  const updateFields: {
+    verification_status: string;
+    verification_reviewed_at: string;
+    rejection_reason: string | null;
+    is_available?: boolean;
+  } = {
+    verification_status: toStatus,
+    verification_reviewed_at: new Date().toISOString(),
+    rejection_reason: params.decision === 'reject' ? params.reason ?? null : null,
+  };
+  if (params.decision === 'suspend') {
+    updateFields.is_available = false;
+  }
+
+  const { data: updatedProvider, error } = await supabase
     .from('provider_profiles')
-    .update({
-      verification_status: toStatus,
-      verification_reviewed_at: new Date().toISOString(),
-      rejection_reason: params.decision === 'reject' ? params.reason : null,
-    })
-    .eq('id', providerId);
+    .update(updateFields)
+    .eq('id', providerId)
+    .eq('verification_status', fromStatus)
+    .select('id');
 
   if (error) {
     throw new ValidationError('Échec de la mise à jour de la vérification');
+  }
+  if (!updatedProvider || updatedProvider.length === 0) {
+    throw new ConflictError('Ce dossier a déjà été traité');
+  }
+
+  if (params.decision === 'suspend') {
+    // A suspended provider must not remain bookable: take their services
+    // offline until a future explicit reinstatement flow exists.
+    const { error: servicesError } = await supabase
+      .from('services')
+      .update({ is_active: false })
+      .eq('provider_id', providerId)
+      .eq('is_active', true);
+    if (servicesError) {
+      throw new ValidationError('Échec de la suspension des services du prestataire');
+    }
   }
 
   await supabase.from('provider_verification_history').insert({
@@ -526,21 +612,25 @@ export async function decideVerification(
 
 export async function listServicesForModeration(
   supabase: AdminClient,
-  params: { status?: string; cursor?: string; limit?: number },
+  params: { status?: string; query?: string; cursor?: string; limit?: number },
 ) {
   const limit = Math.min(params.limit ?? 25, 100);
 
+  // Cursor pagination uses created_at, so ordering must use created_at too.
   let query = supabase
     .from('services')
     .select(
       'id, title_fr, description_fr, base_price_xof, moderation_status, moderation_note, submitted_for_review_at, created_at, provider_profiles ( id, business_name, verification_status ), categories ( id, name_fr )',
     )
     .is('deleted_at', null)
-    .order('submitted_for_review_at', { ascending: true, nullsFirst: false })
+    .order('created_at', { ascending: false })
     .limit(limit + 1);
 
   if (params.status) {
     query = query.eq('moderation_status', params.status);
+  }
+  if (params.query) {
+    query = query.ilike('title_fr', `%${params.query}%`);
   }
   if (params.cursor) {
     query = query.lt('created_at', params.cursor);
@@ -617,15 +707,23 @@ export async function moderateService(
     updates.approved_at = new Date().toISOString();
     updates.approved_by = actor.id;
     updates.is_active = true;
+  } else {
+    // Rejected or suspended services must never stay publicly active.
+    updates.is_active = false;
   }
 
-  const { error } = await supabase
+  const { data: moderatedRows, error } = await supabase
     .from('services')
     .update(updates)
-    .eq('id', serviceId);
+    .eq('id', serviceId)
+    .eq('moderation_status', fromStatus)
+    .select('id');
 
   if (error) {
     throw new ValidationError('Échec de la modération');
+  }
+  if (!moderatedRows || moderatedRows.length === 0) {
+    throw new ConflictError('Ce service a déjà été modifié');
   }
 
   await writeAuditLog(supabase, {
@@ -803,20 +901,33 @@ export async function getFinancialReport(
   supabase: AdminClient,
   params: { from?: string; to?: string },
 ) {
-  let query = supabase
-    .from('payments')
-    .select('amount_xof, commission_amount_xof, provider_amount_xof, refunded_amount_xof, status, created_at')
-    .in('status', ['succeeded', 'partially_refunded', 'refunded']);
+  let payments;
+  let payouts;
+  try {
+    payments = await fetchAllPages(() => {
+      let query = supabase
+        .from('payments')
+        .select('id, amount_xof, commission_amount_xof, provider_amount_xof, refunded_amount_xof, status, created_at')
+        .in('status', ['succeeded', 'partially_refunded', 'refunded'])
+        .order('id', { ascending: true });
 
-  if (params.from) {
-    query = query.gte('created_at', params.from);
-  }
-  if (params.to) {
-    query = query.lte('created_at', params.to);
-  }
+      if (params.from) {
+        query = query.gte('created_at', params.from);
+      }
+      if (params.to) {
+        query = query.lte('created_at', params.to);
+      }
+      return query;
+    });
 
-  const { data: payments, error } = await query.limit(5000);
-  if (error) {
+    payouts = await fetchAllPages(() =>
+      supabase
+        .from('payouts')
+        .select('id, amount_xof, status')
+        .in('status', ['pending', 'processing', 'paid'])
+        .order('id', { ascending: true }),
+    );
+  } catch {
     throw new ValidationError('Failed to build financial report');
   }
 
@@ -824,28 +935,23 @@ export async function getFinancialReport(
   let commission = 0;
   let providerProceeds = 0;
   let refunded = 0;
-  for (const p of payments ?? []) {
+  for (const p of payments) {
     gross += p.amount_xof;
     commission += p.commission_amount_xof;
     providerProceeds += p.provider_amount_xof;
     refunded += p.refunded_amount_xof;
   }
 
-  const { data: payouts } = await supabase
-    .from('payouts')
-    .select('amount_xof, status')
-    .in('status', ['pending', 'processing', 'paid']);
-
-  const pendingPayouts = (payouts ?? [])
+  const pendingPayouts = payouts
     .filter((p) => ['pending', 'processing'].includes(p.status))
     .reduce((sum, p) => sum + p.amount_xof, 0);
-  const paidOutPayouts = (payouts ?? [])
+  const paidOutPayouts = payouts
     .filter((p) => p.status === 'paid')
     .reduce((sum, p) => sum + p.amount_xof, 0);
 
   return {
     period: { from: params.from ?? null, to: params.to ?? null },
-    transactionCount: payments?.length ?? 0,
+    transactionCount: payments.length,
     grossVolumeXof: gross,
     commissionRevenueXof: commission,
     providerProceedsXof: providerProceeds,
@@ -1194,18 +1300,22 @@ export async function getAnalytics(
   const days = Math.min(Math.max(params.days ?? 30, 7), 365);
   const since = new Date(Date.now() - days * 24 * 3600 * 1000).toISOString();
 
-  const { data: bookings } = await supabase
-    .from('bookings')
-    .select('created_at, status, total_amount_xof')
-    .gte('created_at', since)
-    .limit(10000);
+  const bookings = await fetchAllPages(() =>
+    supabase
+      .from('bookings')
+      .select('id, created_at, status, total_amount_xof')
+      .gte('created_at', since)
+      .order('id', { ascending: true }),
+  );
 
-  const { data: payments } = await supabase
-    .from('payments')
-    .select('created_at, amount_xof, commission_amount_xof, status')
-    .in('status', ['succeeded', 'partially_refunded', 'refunded'])
-    .gte('created_at', since)
-    .limit(10000);
+  const payments = await fetchAllPages(() =>
+    supabase
+      .from('payments')
+      .select('id, created_at, amount_xof, commission_amount_xof, status')
+      .in('status', ['succeeded', 'partially_refunded', 'refunded'])
+      .gte('created_at', since)
+      .order('id', { ascending: true }),
+  );
 
   // Bucket by day (Africa/Dakar is UTC+0 year-round, so UTC dates align).
   const dayMap = new Map<
@@ -1217,7 +1327,7 @@ export async function getAnalytics(
     dayMap.set(d, { bookings: 0, completed: 0, volume: 0, commission: 0 });
   }
 
-  for (const b of bookings ?? []) {
+  for (const b of bookings) {
     const day = b.created_at.slice(0, 10);
     const entry = dayMap.get(day);
     if (entry) {
@@ -1225,7 +1335,7 @@ export async function getAnalytics(
       if (b.status === 'completed') entry.completed += 1;
     }
   }
-  for (const p of payments ?? []) {
+  for (const p of payments) {
     const day = p.created_at.slice(0, 10);
     const entry = dayMap.get(day);
     if (entry) {
@@ -1239,15 +1349,17 @@ export async function getAnalytics(
     .map(([date, values]) => ({ date, ...values }));
 
   // Popular categories (approved services grouped by category).
-  const { data: categoryCounts } = await supabase
-    .from('services')
-    .select('categories ( name_fr )')
-    .eq('moderation_status', 'approved')
-    .is('deleted_at', null)
-    .limit(2000);
+  const categoryCounts = await fetchAllPages(() =>
+    supabase
+      .from('services')
+      .select('id, categories ( name_fr )')
+      .eq('moderation_status', 'approved')
+      .is('deleted_at', null)
+      .order('id', { ascending: true }),
+  );
 
   const categoryMap = new Map<string, number>();
-  for (const row of categoryCounts ?? []) {
+  for (const row of categoryCounts) {
     const category = Array.isArray(row.categories) ? row.categories[0] : row.categories;
     const name = (category as { name_fr?: string } | null)?.name_fr;
     if (name) {
@@ -1341,54 +1453,98 @@ export async function resolveDispute(
     throw new ConflictError('Ce litige est déjà résolu');
   }
 
-  if (params.resolutionType === 'partial_refund') {
-    if (!params.refundAmountXof || params.refundAmountXof <= 0) {
-      throw new ValidationError('Montant de remboursement partiel requis');
-    }
+  let refundAmount: number | null = null;
+  if (params.resolutionType === 'partial_refund' || params.resolutionType === 'full_refund') {
     if (!dispute.payment_id) {
       throw new ConflictError('Aucun paiement associé à ce litige');
     }
+    const { data: payment } = await supabase
+      .from('payments')
+      .select('id, amount_xof, refunded_amount_xof, status')
+      .eq('id', dispute.payment_id)
+      .maybeSingle();
+    if (!payment) {
+      throw new ConflictError('Aucun paiement associé à ce litige');
+    }
+    const remaining = payment.amount_xof - payment.refunded_amount_xof;
+    if (remaining <= 0 || !['succeeded', 'partially_refunded'].includes(payment.status)) {
+      throw new ConflictError('Ce paiement a déjà été remboursé');
+    }
+
+    if (params.resolutionType === 'partial_refund') {
+      if (!params.refundAmountXof || params.refundAmountXof <= 0) {
+        throw new ValidationError('Montant de remboursement partiel requis');
+      }
+      if (params.refundAmountXof > remaining) {
+        throw new ValidationError('Le montant remboursé dépasse le paiement');
+      }
+      refundAmount = params.refundAmountXof;
+    } else {
+      // Full refund persists the actual remaining amount on the dispute row.
+      refundAmount = remaining;
+    }
+
     await paymentsService.requestRefund(supabase, {
       userId: actor.id,
       isAdmin: true,
       paymentId: dispute.payment_id,
-      amountXof: params.refundAmountXof,
-      reason: 'dispute_resolution',
-    });
-  } else if (params.resolutionType === 'full_refund') {
-    if (!dispute.payment_id) {
-      throw new ConflictError('Aucun paiement associé à ce litige');
-    }
-    await paymentsService.requestRefund(supabase, {
-      userId: actor.id,
-      isAdmin: true,
-      paymentId: dispute.payment_id,
+      amountXof: refundAmount,
       reason: 'dispute_resolution',
     });
   }
 
-  const { error } = await supabase
+  const { data: resolvedRows, error } = await supabase
     .from('disputes')
     .update({
       status: 'resolved',
       resolution: params.resolution,
       resolution_type: params.resolutionType,
-      refund_amount_xof: params.refundAmountXof ?? null,
+      refund_amount_xof: refundAmount,
       resolved_by: actor.id,
       resolved_at: new Date().toISOString(),
     })
-    .eq('id', disputeId);
+    .eq('id', disputeId)
+    .in('status', ['open', 'under_review'])
+    .select('id');
 
   if (error) {
     throw new ValidationError('Échec de la résolution du litige');
   }
+  if (!resolvedRows || resolvedRows.length === 0) {
+    throw new ConflictError('Ce litige a déjà été résolu');
+  }
 
   if (params.finalBookingStatus) {
-    await supabase
+    const { data: bookingBefore } = await supabase
       .from('bookings')
-      .update({ status: params.finalBookingStatus })
+      .select('status')
       .eq('id', dispute.booking_id)
-      .eq('status', 'disputed');
+      .maybeSingle();
+    if (!bookingBefore) {
+      throw new NotFoundError('Booking', dispute.booking_id);
+    }
+    if (bookingBefore.status !== params.finalBookingStatus) {
+      const { data: bookingRows, error: bookingError } = await supabase
+        .from('bookings')
+        .update({ status: params.finalBookingStatus })
+        .eq('id', dispute.booking_id)
+        .eq('status', 'disputed')
+        .select('id');
+      if (bookingError) {
+        throw new ValidationError('Échec de la mise à jour de la réservation');
+      }
+      if (!bookingRows || bookingRows.length === 0) {
+        throw new ConflictError('La réservation a déjà été modifiée');
+      }
+      await supabase.from('booking_status_history').insert({
+        booking_id: dispute.booking_id,
+        from_status: bookingBefore.status,
+        to_status: params.finalBookingStatus,
+        changed_by: actor.id,
+        changed_by_role: 'admin',
+        reason: `Résolution du litige: ${params.resolution}`,
+      });
+    }
   }
 
   await writeAuditLog(supabase, {
@@ -1410,14 +1566,18 @@ export async function updateDisputeStatus(
   status: 'under_review' | 'closed',
   req: { ip?: string; userAgent?: string },
 ) {
-  const { error } = await supabase
+  const { data: updatedRows, error } = await supabase
     .from('disputes')
     .update({ status })
     .eq('id', disputeId)
-    .in('status', ['open', 'under_review']);
+    .in('status', ['open', 'under_review'])
+    .select('id');
 
   if (error) {
     throw new ValidationError('Échec de la mise à jour du litige');
+  }
+  if (!updatedRows || updatedRows.length === 0) {
+    throw new ConflictError('Ce litige n\'est plus modifiable');
   }
 
   await writeAuditLog(supabase, {
@@ -1469,20 +1629,36 @@ export async function resolveReviewReport(
     throw new ConflictError('Ce signalement a déjà été traité');
   }
 
-  await supabase
+  const { data: resolvedRows, error: reportError } = await supabase
     .from('review_reports')
     .update({
       status: params.action,
       resolved_by: actor.id,
       resolved_at: new Date().toISOString(),
     })
-    .eq('id', reportId);
+    .eq('id', reportId)
+    .eq('status', 'pending')
+    .select('id');
+
+  if (reportError) {
+    throw new ValidationError('Échec de la résolution du signalement');
+  }
+  if (!resolvedRows || resolvedRows.length === 0) {
+    throw new ConflictError('Ce signalement a déjà été traité');
+  }
 
   if (params.action === 'actioned' && params.hideReview) {
-    await supabase
+    const { data: hiddenRows, error: hideError } = await supabase
       .from('reviews')
       .update({ is_public: false })
-      .eq('id', report.review_id);
+      .eq('id', report.review_id)
+      .select('id');
+    if (hideError) {
+      throw new ValidationError('Échec du masquage de l\'avis');
+    }
+    if (!hiddenRows || hiddenRows.length === 0) {
+      throw new NotFoundError('Review', report.review_id);
+    }
   }
 
   await writeAuditLog(supabase, {

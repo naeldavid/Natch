@@ -6,12 +6,22 @@
 
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { api } from '../lib/api';
+import { api, ApiError } from '../lib/api';
 import { formatXof, formatDateTime } from '../lib/format';
 import { Badge, Button, Input, Modal, PageHeader, Select } from '../components/ui';
 import { DisputeStatusBadge } from '../components/StatusBadge';
 import { DataBoundary, ErrorState, LoadingState } from '../components/StateViews';
 import type { DisputeRow } from '../types/api';
+
+function validateRefundAmount(amount: string, max: number): string | undefined {
+  const trimmed = amount.trim();
+  if (!trimmed) return 'Montant requis';
+  const value = Number(trimmed);
+  if (Number.isNaN(value) || !Number.isInteger(value)) return 'Doit être un entier';
+  if (value <= 0) return 'Doit être positif';
+  if (value > max) return `Ne peut pas dépasser ${formatXof(max)}`;
+  return undefined;
+}
 
 export function DisputesPage() {
   const queryClient = useQueryClient();
@@ -20,6 +30,7 @@ export function DisputesPage() {
   const [resolution, setResolution] = useState('');
   const [resolutionType, setResolutionType] = useState<'full_refund' | 'partial_refund' | 'no_refund'>('full_refund');
   const [refundAmount, setRefundAmount] = useState('');
+  const [resolveError, setResolveError] = useState<string | null>(null);
 
   const { data: disputes, isLoading, error, refetch } = useQuery({
     queryKey: ['admin-disputes', status],
@@ -30,20 +41,30 @@ export function DisputesPage() {
   });
 
   const resolveMutation = useMutation({
-    mutationFn: () =>
-      api.post(`/admin/disputes/${resolveTarget!.id}/resolve`, {
+    mutationFn: () => {
+      const maxAmount = resolveTarget?.booking?.totalAmountXof ?? 0;
+      const amountError = validateRefundAmount(refundAmount, maxAmount);
+      if (resolutionType === 'partial_refund' && amountError) {
+        throw new Error(amountError);
+      }
+      return api.post(`/admin/disputes/${resolveTarget!.id}/resolve`, {
         resolution,
         resolutionType,
         refundAmountXof:
           resolutionType === 'partial_refund' && refundAmount ? Number(refundAmount) : undefined,
         finalBookingStatus: resolutionType === 'no_refund' ? 'completed' : 'refunded',
-      }),
+      });
+    },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['admin-disputes'] });
       queryClient.invalidateQueries({ queryKey: ['overview'] });
       setResolveTarget(null);
       setResolution('');
       setRefundAmount('');
+      setResolveError(null);
+    },
+    onError: (err) => {
+      setResolveError(err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Erreur inattendue');
     },
   });
 
@@ -67,6 +88,8 @@ export function DisputesPage() {
             { value: 'open', label: 'Ouverts' },
             { value: 'under_review', label: 'En examen' },
             { value: 'resolved', label: 'Résolus' },
+            { value: 'closed', label: 'Clos' },
+            { value: 'rejected', label: 'Rejetés' },
             { value: '', label: 'Tous' },
           ]}
           value={status}
@@ -168,6 +191,12 @@ export function DisputesPage() {
               value={refundAmount}
               onChange={(e) => setRefundAmount(e.target.value)}
               placeholder={String(resolveTarget?.booking?.totalAmountXof ?? '')}
+              error={
+                validateRefundAmount(
+                  refundAmount,
+                  resolveTarget?.booking?.totalAmountXof ?? 0
+                )
+              }
             />
           )}
 
@@ -179,13 +208,19 @@ export function DisputesPage() {
             placeholder="Expliquez la décision communiquée aux parties"
           />
 
+          {resolveError && (
+            <div className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700 dark:bg-red-900/30 dark:text-red-300">
+              {resolveError}
+            </div>
+          )}
+
           <div className="flex justify-end gap-3">
             <Button variant="secondary" onClick={() => setResolveTarget(null)}>
               Annuler
             </Button>
             <Button
               loading={resolveMutation.isPending}
-              disabled={resolution.trim().length < 3}
+              disabled={resolution.trim().length < 3 || resolveMutation.isPending}
               onClick={() => resolveMutation.mutate()}
             >
               Résoudre

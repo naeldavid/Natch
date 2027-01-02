@@ -931,6 +931,14 @@ isOneToOne: true
 "create_booking_with_capacity_check":
 { Args: { "p_add_on_ids"?: (string)[],"p_address_snapshot"?: Json,"p_customer_id": string,"p_customer_notes"?: string,"p_idempotency_key"?: string,"p_package_ids"?: (string)[],"p_scheduled_start": string,"p_service_id": string }; Returns: string
                            },
+"create_payout_request":
+{ Args: { "p_amount_xof": number,"p_idempotency_key": string,"p_payment_provider"?: string,"p_provider_id": string,"p_requested_by"?: string }; Returns: {
+              "amount_xof": number,
+              "created": boolean,
+              "payout_id": string,
+              "status": string
+            }[]
+                           },
 "current_user_id":
 { Args: Record<PropertyKey, never>; Returns: string
                            },

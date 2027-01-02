@@ -1,6 +1,6 @@
 # Database
 
-PostgreSQL 16 / Supabase. The schema is defined by **11 version-controlled migrations** that apply cleanly to a fresh database and are verified by automated test suites (see [Testing](#testing)).
+PostgreSQL 16 / Supabase. The schema is defined by **13 version-controlled migrations** that apply cleanly to a fresh database and are verified by automated test suites (see [Testing](#testing)).
 
 ## Migrations
 
@@ -17,6 +17,8 @@ PostgreSQL 16 / Supabase. The schema is defined by **11 version-controlled migra
 | 0009 | `messaging_notifications.sql` | `conversations`, `messages`, `conversation_reads`, `notifications`, `push_tokens` |
 | 0010 | `admin_disputes.sql` | `disputes`, `dispute_messages`, `admin_audit_logs`, `favorites`, `recently_viewed` |
 | 0011 | `seed.sql` | Senegal launch categories + non-secret platform config (commission deliberately **not** seeded) |
+| 0012 | `integrity_fixes.sql` | Strict booking RPC (package/add-on ownership, full-day window), financial race prevention (one active payment per booking, one pending refund per payment, payout idempotency, one open dispute per booking), atomic `create_payout_request` RPC, refund-aware `get_provider_balance`, review-rating triggers on delete |
+| 0013 | `fix_available_slots.sql` | Fixes `compute_available_slots` candidate generation: slots were pushed outside the weekly window because `generate_series` offsets were multiplied by the slot duration a second time |
 
 ## Core tables
 
@@ -71,7 +73,7 @@ RLS is enabled on **every** table. The enforcement model:
 - **Public reads**: approved services, active categories, public reviews, provider marketplace summaries.
 - **Admin reads** gated by `is_admin()` (security-definer helper).
 
-This model is verified by the RLS test suite (26 assertions covering customer/provider/admin boundaries, role-escalation resistance, direct-write rejection, and ledger/history/audit immutability).
+This model is verified by the RLS test suite (28 assertions covering customer/provider/admin boundaries, role-escalation resistance, direct-write rejection, and ledger/history/audit immutability).
 
 ## Key functions
 
@@ -93,7 +95,7 @@ cd backend
 
 The runner recreates clean databases, applies the auth shim (`tests/setup_auth_shim.sql` — emulates `auth.users` + `auth.uid()`), applies all migrations, and runs:
 
-- **`rls_smoke_test.sql`** — 26 assertions on access boundaries and immutability, executed under a dedicated `authenticated` role so RLS is genuinely enforced.
-- **`booking_rpc_test.sql`** — 18 assertions on booking creation, pricing, capacity, idempotency, working-hours and unavailable-date enforcement, and slot generation.
+- **`rls_smoke_test.sql`** — 28 assertions on access boundaries and immutability, executed under a dedicated `authenticated` role so RLS is genuinely enforced.
+- **`booking_rpc_test.sql`** — 43 assertions on booking creation, pricing, capacity, idempotency, working-hours and unavailable-date enforcement, slot generation (including the 0013 fix), plus migration-0012 integrity regressions (cross-service option rejection, cross-customer idempotency conflicts, past bookings, unique active payment/refund/dispute constraints, atomic payout RPC, refund-aware provider balance).
 
 Both suites pass against real PostgreSQL.

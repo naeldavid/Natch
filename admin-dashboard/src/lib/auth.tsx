@@ -53,8 +53,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           // Authenticated but not an admin — not allowed.
           tokenStore.clear();
         }
-      } catch {
-        tokenStore.clear();
+      } catch (err) {
+        // Only clear the session on an actual auth failure; a transient
+        // network/server error must not log the administrator out.
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          tokenStore.clear();
+        }
       } finally {
         if (!cancelled) setIsLoading(false);
       }

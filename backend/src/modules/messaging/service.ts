@@ -31,49 +31,68 @@ export async function listConversations(
     .select(
       `id, booking_id, last_message_at, created_at,
        participant_low, participant_high,
-       messages:messages ( content, message_type, created_at, sender_id ),
        reads:conversation_reads ( user_id, last_read_at )`,
     )
     .or(`participant_low.eq.${userId},participant_high.eq.${userId}`)
-    .order('last_message_at', { ascending: false, nullsFirst: false });
+    .order('last_message_at', { ascending: false, nullsFirst: false })
+    .order('id', { ascending: false });
 
   if (error) {
     throw new ValidationError('Failed to list conversations');
   }
 
-  return (data ?? []).map((c) => {
-    const messages = Array.isArray(c.messages) ? c.messages : [];
-    const lastMessage = messages.length > 0 ? messages[messages.length - 1] : null;
-    const reads = Array.isArray(c.reads) ? c.reads : [];
-    const myRead = reads.find((r) => r.user_id === userId);
-    const lastReadAt = myRead?.last_read_at;
+  const conversations = data ?? [];
 
-    const unreadCount = messages.filter(
-      (m) =>
-        m.sender_id !== userId &&
-        (!lastReadAt || new Date(m.created_at) > new Date(lastReadAt)),
-    ).length;
+  // Fetch the last message and unread count deterministically per
+  // conversation instead of relying on an unordered, unbounded embed.
+  return Promise.all(
+    conversations.map(async (c) => {
+      const reads = Array.isArray(c.reads) ? c.reads : [];
+      const myRead = reads.find((r) => r.user_id === userId);
+      const lastReadAt = myRead?.last_read_at;
 
-    const otherId =
-      c.participant_low === userId ? c.participant_high : c.participant_low;
+      const { data: lastRows } = await supabase
+        .from('messages')
+        .select('content, message_type, created_at, sender_id')
+        .eq('conversation_id', c.id)
+        .is('deleted_at', null)
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: false })
+        .limit(1);
+      const lastMessage = Array.isArray(lastRows) && lastRows.length > 0 ? lastRows[0] : null;
 
-    return {
-      id: c.id,
-      bookingId: c.booking_id,
-      otherParticipantId: otherId,
-      lastMessageAt: c.last_message_at,
-      lastMessage: lastMessage
-        ? {
-            content: lastMessage.content,
-            messageType: lastMessage.message_type,
-            createdAt: lastMessage.created_at,
-            senderId: lastMessage.sender_id,
-          }
-        : null,
-      unreadCount,
-      createdAt: c.created_at,
-    };
-  });
+      let unreadQuery = supabase
+        .from('messages')
+        .select('id', { count: 'exact', head: true })
+        .eq('conversation_id', c.id)
+        .is('deleted_at', null)
+        .neq('sender_id', userId);
+      if (lastReadAt) {
+        unreadQuery = unreadQuery.gt('created_at', lastReadAt);
+      }
+      const { count: unreadCount } = await unreadQuery;
+
+      const otherId =
+        c.participant_low === userId ? c.participant_high : c.participant_low;
+
+      return {
+        id: c.id,
+        bookingId: c.booking_id,
+        otherParticipantId: otherId,
+        lastMessageAt: c.last_message_at,
+        lastMessage: lastMessage
+          ? {
+              content: lastMessage.content,
+              messageType: lastMessage.message_type,
+              createdAt: lastMessage.created_at,
+              senderId: lastMessage.sender_id,
+            }
+          : null,
+        unreadCount: unreadCount ?? 0,
+        createdAt: c.created_at,
+      };
+    }),
+  );
 }
 
 export async function getOrCreateConversation(
@@ -96,6 +115,30 @@ export async function getOrCreateConversation(
     throw new NotFoundError('User', params.otherUserId);
   }
 
+  // A booking context may only be attached when both participants belong to
+  // that booking (customer and the provider's user account).
+  if (params.bookingId) {
+    const { data: booking } = await supabase
+      .from('bookings')
+      .select('id, customer_id, provider_id, provider_profile:provider_profiles!bookings_provider_id_fkey ( user_id )')
+      .eq('id', params.bookingId)
+      .maybeSingle();
+
+    if (!booking) {
+      throw new NotFoundError('Booking', params.bookingId);
+    }
+    const providerProfile = Array.isArray(booking.provider_profile)
+      ? booking.provider_profile[0]
+      : booking.provider_profile;
+    const providerUserId = (providerProfile as { user_id?: string } | null)?.user_id ?? null;
+    const participants = new Set(
+      [booking.customer_id, providerUserId].filter((id): id is string => Boolean(id)),
+    );
+    if (!participants.has(userId) || !participants.has(params.otherUserId)) {
+      throw new AuthorizationError('Réservation non liée à ces participants');
+    }
+  }
+
   const [low, high] = canonicalPair(userId, params.otherUserId);
 
   const { data: existing } = await supabase
@@ -110,7 +153,8 @@ export async function getOrCreateConversation(
       await supabase
         .from('conversations')
         .update({ booking_id: params.bookingId })
-        .eq('id', existing.id);
+        .eq('id', existing.id)
+        .is('booking_id', null);
     }
     return { id: existing.id, created: false };
   }
@@ -129,11 +173,18 @@ export async function getOrCreateConversation(
     // Race: another request created it concurrently.
     const { data: retry } = await supabase
       .from('conversations')
-      .select('id')
+      .select('id, booking_id')
       .eq('participant_low', low)
       .eq('participant_high', high)
       .maybeSingle();
     if (retry) {
+      if (params.bookingId && !retry.booking_id) {
+        await supabase
+          .from('conversations')
+          .update({ booking_id: params.bookingId })
+          .eq('id', retry.id)
+          .is('booking_id', null);
+      }
       return { id: retry.id, created: false };
     }
     throw new ValidationError('Échec de la création de la conversation');

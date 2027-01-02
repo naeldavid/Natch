@@ -4,7 +4,7 @@ import { requireAuth, type AuthenticatedRequest } from '../../middleware/auth.js
 import { asyncHandler } from '../../middleware/errorHandler.js';
 import { validateBody, validateParams, validateQuery } from '../../middleware/validation.js';
 import { mutationLimiter, searchLimiter } from '../../middleware/rateLimiter.js';
-import { getSupabaseAdmin } from '../../shared/supabase.js';
+import { getSupabaseAdmin, createUserClient } from '../../shared/supabase.js';
 import * as servicesService from './service.js';
 import * as providersService from '../providers/service.js';
 import {
@@ -84,9 +84,26 @@ router.get(
   '/:id',
   validateParams(idParamSchema),
   asyncHandler(async (req, res) => {
+    // Optional authentication: public clients see approved/active services,
+    // while an authenticated owner can reopen their draft/rejected/inactive
+    // service in the editor. Invalid/absent tokens simply stay anonymous.
+    let viewerId: string | undefined;
+    const authHeader = req.headers.authorization;
+    if (authHeader?.startsWith('Bearer ')) {
+      try {
+        const token = authHeader.slice(7);
+        const { data, error } = await createUserClient(token).auth.getUser();
+        if (!error && data.user) {
+          viewerId = data.user.id;
+        }
+      } catch {
+        viewerId = undefined;
+      }
+    }
     const service = await servicesService.getServiceDetail(
       getSupabaseAdmin(),
       req.params.id,
+      viewerId ? { viewerId } : {},
     );
     // Fire-and-forget view counter (never fails the request).
     void servicesService.incrementViewCount(getSupabaseAdmin(), req.params.id);

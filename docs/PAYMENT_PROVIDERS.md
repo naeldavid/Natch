@@ -98,6 +98,15 @@ Natch's payment layer enforces these rules in code (see `backend/src/shared/paym
 
 ---
 
+## Sandbox verification procedure
+
+A complete, step-by-step sandbox verification procedure (hosted checkout,
+webhook authenticity, duplicate delivery, failures, manual refunds, manual
+payouts, reconciliation and ledger consistency) is documented in
+[PAYDUNYA_SANDBOX_VERIFICATION.md](PAYDUNYA_SANDBOX_VERIFICATION.md). It has
+**not been executed yet** — no merchant sandbox credentials exist in this
+environment. Production payments stay disabled until it passes.
+
 ## What must happen before production payments
 
 1. Register the Senegalese business and complete PayDunya KYC/merchant onboarding.

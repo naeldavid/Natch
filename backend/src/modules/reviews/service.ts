@@ -71,6 +71,9 @@ export async function createReview(
     .single();
 
   if (error || !review) {
+    if (error?.code === '23505') {
+      throw new ConflictError('Cette réservation a déjà été évaluée');
+    }
     throw new ValidationError('Échec de la publication de l\'avis');
   }
 
@@ -197,13 +200,18 @@ export async function respondToReview(
     throw new ValidationError('Réponse trop longue');
   }
 
-  const { error } = await supabase
+  const { data: updated, error } = await supabase
     .from('reviews')
     .update({ provider_response: response, responded_at: new Date().toISOString() })
-    .eq('id', reviewId);
+    .eq('id', reviewId)
+    .eq('provider_id', providerProfile.id)
+    .select('id');
 
   if (error) {
     throw new ValidationError('Échec de la réponse à l\'avis');
+  }
+  if (!updated || updated.length === 0) {
+    throw new ConflictError('Cet avis a été modifié ; réessayez');
   }
 
   await createNotification(supabase, {
@@ -232,9 +240,17 @@ export async function deleteReview(
     throw new AuthorizationError('Cet avis ne vous appartient pas');
   }
 
-  const { error } = await supabase.from('reviews').delete().eq('id', reviewId);
+  const { data: deleted, error } = await supabase
+    .from('reviews')
+    .delete()
+    .eq('id', reviewId)
+    .eq('customer_id', customerId)
+    .select('id');
   if (error) {
     throw new ValidationError('Échec de la suppression de l\'avis');
+  }
+  if (!deleted || deleted.length === 0) {
+    throw new ConflictError('Cet avis a déjà été supprimé');
   }
 }
 
@@ -304,7 +320,7 @@ export async function listProviderReviews(
     .select(
       `id, rating, title_fr, comment_fr, provider_response, responded_at, created_at,
        service:services ( id, title_fr ),
-       customer:users!reviews_customer_id_fkey ( user_profiles ( first_name, last_name ) )`,
+       customer:users!reviews_customer_id_fkey ( user_profiles ( first_name, last_name, avatar_url ) )`,
     )
     .eq('provider_id', providerProfile.id)
     .order('created_at', { ascending: false })
@@ -313,5 +329,31 @@ export async function listProviderReviews(
   if (error) {
     throw new ValidationError('Failed to list reviews');
   }
-  return data ?? [];
+
+  return (data ?? []).map((r) => {
+    const customer = Array.isArray(r.customer) ? r.customer[0] : r.customer;
+    const profile = customer
+      ? Array.isArray(customer.user_profiles)
+        ? customer.user_profiles[0]
+        : customer.user_profiles
+      : null;
+    const service = Array.isArray(r.service) ? r.service[0] : r.service;
+    return {
+      id: r.id,
+      rating: r.rating,
+      titleFr: r.title_fr,
+      commentFr: r.comment_fr,
+      providerResponse: r.provider_response,
+      respondedAt: r.responded_at,
+      createdAt: r.created_at,
+      service: service ? { id: service.id, titleFr: service.title_fr } : null,
+      customer: profile
+        ? {
+            displayName:
+              [profile.first_name, profile.last_name].filter(Boolean).join(' ') || 'Client',
+            avatarUrl: profile.avatar_url ?? null,
+          }
+        : { displayName: 'Client', avatarUrl: null },
+    };
+  });
 }

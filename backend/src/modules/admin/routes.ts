@@ -161,9 +161,11 @@ router.post(
     await adminService.reviewVerificationDocument(
       getSupabaseAdmin(),
       actorOf(req),
+      req.params.id,
       req.params.documentId,
       req.body.decision,
       req.body.note,
+      auditContext(req),
     );
     res.status(204).end();
   }),
@@ -511,7 +513,7 @@ router.get(
     const result = await listAuditLogs(getSupabaseAdmin(), {
       cursor: q.cursor,
       limit: q.limit,
-      action: q.status,
+      action: q.action,
     });
     res.json({ data: result.data, meta: result.meta });
   }),

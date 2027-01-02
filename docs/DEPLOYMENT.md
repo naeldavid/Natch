@@ -24,7 +24,7 @@ Natch is a monorepo with three deployables, each with a different target. This d
    supabase link --project-ref <ref>
    supabase db push
    ```
-   Or apply `backend/supabase/migrations/0001…0011` via the SQL editor / `psql`.
+   Or apply `backend/supabase/migrations/0001…0013` via the SQL editor / `psql`.
 
 ### Option B — Local / self-managed PostgreSQL
 ```bash
@@ -137,6 +137,8 @@ Then archive and upload via Xcode (TestFlight/App Store).
 - **backend**: typecheck, lint, tests
 - **admin-dashboard**: typecheck, lint, tests, build
 - **database**: migrations + RLS + RPC suites against a Postgres service container
+
+The full HTTP end-to-end suite (`npm run test:e2e`) is **not** part of CI: it needs external Supabase Auth credentials plus local PostgreSQL/PostgREST. Run it locally before releases.
 
 iOS is intentionally **not** built or tested in CI: Xcode builds and unit tests run locally on the maintainer's Mac (`cd ios/Natch && xcodebuild -project Natch.xcodeproj -scheme Natch -destination 'platform=iOS Simulator,name=iPhone 17' build test`).
 

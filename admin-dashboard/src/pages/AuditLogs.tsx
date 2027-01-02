@@ -6,8 +6,9 @@
 import { useState } from 'react';
 import { useInfiniteList } from '../lib/useInfiniteList';
 import { formatDateTime } from '../lib/format';
-import { Badge, Button, PageHeader, Select } from '../components/ui';
-import { DataTable, type Column } from '../components/DataTable';
+import { Button, PageHeader, Select } from '../components/ui';
+import { DataTable } from '../components/DataTable';
+import { DataBoundary, ErrorState, LoadingState } from '../components/StateViews';
 import type { AuditLogRow } from '../types/api';
 
 const ACTION_GROUPS = [
@@ -24,113 +25,58 @@ const ACTION_GROUPS = [
 export function AuditLogsPage() {
   const [actionFilter, setActionFilter] = useState('');
 
-  // The backend filters by exact action; we fetch all and filter client-side
-  // for group prefixes, while still paginating server-side.
   const { rows, isLoading, isFetchingNextPage, hasNextPage, fetchNextPage, error, refetch } =
-    useInfiniteList<AuditLogRow>(['admin-audit-logs'], '/admin/audit-logs', { limit: 50 });
+    useInfiniteList<AuditLogRow>(['admin-audit-logs', actionFilter], '/admin/audit-logs', {
+      action: actionFilter || undefined,
+    });
 
-  const filtered = actionFilter
-    ? rows.filter((r) => r.action.startsWith(actionFilter))
-    : rows;
-
-  const columns: Column<AuditLogRow>[] = [
-    {
-      key: 'action',
-      header: 'Action',
-      render: (row) => <Badge tone="brand">{row.action}</Badge>,
-    },
-    {
-      key: 'resource',
-      header: 'Ressource',
-      render: (row) => (
-        <span className="text-slate-600 dark:text-slate-300">
-          {row.resource_type}
-          {row.resource_id ? ` · ${row.resource_id.slice(0, 8)}…` : ''}
-        </span>
-      ),
-    },
-    {
-      key: 'actor',
-      header: 'Actor',
-      render: (row) => (
-        <span className="text-slate-500">
-          {row.actor_role ?? 'system'}
-          {row.actor_id ? ` · ${row.actor_id.slice(0, 8)}…` : ''}
-        </span>
-      ),
-    },
-    {
-      key: 'changes',
-      header: 'Modifications',
-      render: (row) => (
-        <div className="max-w-xs text-xs">
-          {row.before_values && (
-            <p className="truncate text-slate-400">
-              avant : <code>{JSON.stringify(row.before_values)}</code>
-            </p>
-          )}
-          {row.after_values && (
-            <p className="truncate text-slate-600 dark:text-slate-300">
-              après : <code>{JSON.stringify(row.after_values)}</code>
-            </p>
-          )}
-          {!row.before_values && !row.after_values && <span className="text-slate-400">—</span>}
-        </div>
-      ),
-    },
-    {
-      key: 'date',
-      header: 'Date',
-      render: (row) => (
-        <span className="whitespace-nowrap text-slate-500">{formatDateTime(row.created_at)}</span>
-      ),
-    },
-  ];
+  if (isLoading) return <LoadingState />;
+  if (error) return <ErrorState message={error instanceof Error ? error.message : undefined} onRetry={refetch} />;
 
   return (
     <div>
-      <PageHeader
-        title="Journal d'audit"
-        description="Trace immuable de toutes les actions privilégiées"
-      />
+      <PageHeader title="Journal d'audit" description="Actions administratives (en lecture seule)" />
 
-      <div className="mb-4 w-64">
+      <div className="mb-4 flex flex-wrap items-center gap-4">
         <Select
-          name="action"
+          name="actionFilter"
           options={ACTION_GROUPS}
           value={actionFilter}
           onChange={(e) => setActionFilter(e.target.value)}
+          className="w-64"
         />
       </div>
 
-      <DataTable
-        columns={columns}
-        rows={filtered}
-        rowKey={(row) => row.id}
+      <DataBoundary
         isLoading={isLoading}
         error={error}
-        onRetry={refetch}
-        emptyTitle="Aucune entrée d'audit"
-        emptyDescription={
-          actionFilter
-            ? 'Aucune action de ce type n\'a encore été effectuée.'
-            : 'Les actions administratives apparaîtront ici.'
-        }
-      />
-
+        data={rows}
+        isEmpty={rows.length === 0}
+        emptyTitle="Aucune entrée"
+      >
+        <DataTable
+          columns={[
+            { key: 'created_at', header: 'Date', render: (row) => formatDateTime(row.created_at) },
+            { key: 'action', header: 'Action', render: (row) => row.action },
+            { key: 'resource_type', header: 'Type', render: (row) => row.resource_type },
+            { key: 'resource_id', header: 'Ressource', render: (row) => row.resource_id ?? '—' },
+            { key: 'actor_id', header: 'Administrateur', render: (row) => row.actor_id ?? '—' },
+            { key: 'ip_address', header: 'IP', render: (row) => row.ip_address ?? '—' },
+          ]}
+          rows={rows}
+          rowKey={(row) => row.id}
+          isLoading={isLoading}
+          error={error}
+          onRetry={refetch}
+          emptyTitle="Aucune entrée"
+        />
+      </DataBoundary>
       {hasNextPage && (
         <div className="mt-4 flex justify-center">
           <Button variant="secondary" onClick={() => fetchNextPage()} loading={isFetchingNextPage}>
             Charger plus
           </Button>
         </div>
-      )}
-
-      {actionFilter && filtered.length === 0 && rows.length > 0 && (
-        <p className="mt-4 text-center text-sm text-slate-500">
-          {rows.length} entrées chargées, aucune ne correspond au filtre « {actionFilter} ».
-          Chargez plus pour explorer davantage.
-        </p>
       )}
     </div>
   );

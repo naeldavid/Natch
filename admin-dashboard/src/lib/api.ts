@@ -60,28 +60,85 @@ function buildUrl(path: string, query?: QueryParams): string {
   return qs ? `${url}?${qs}` : url;
 }
 
+interface AuthSession {
+  accessToken: string;
+  refreshToken: string;
+  expiresIn: number;
+}
+
+interface RefreshResponse {
+  data?: { session?: AuthSession };
+}
+
+let refreshInFlight: Promise<string | null> | null = null;
+
+async function refreshAccessToken(): Promise<string | null> {
+  if (refreshInFlight) return refreshInFlight;
+  const refreshToken = tokenStore.refresh;
+  if (!refreshToken) return null;
+  refreshInFlight = (async () => {
+    try {
+      const res = await fetch(buildUrl('/auth/refresh'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refreshToken }),
+      });
+      if (!res.ok) return null;
+      const body = (await res.json()) as RefreshResponse;
+      const session = body.data?.session;
+      if (!session?.accessToken) return null;
+      tokenStore.set(session.accessToken, session.refreshToken);
+      return session.accessToken;
+    } catch {
+      return null;
+    } finally {
+      refreshInFlight = null;
+    }
+  })();
+  return refreshInFlight;
+}
+
 async function request<T>(
   method: string,
   path: string,
   options: { body?: unknown; query?: QueryParams } = {},
 ): Promise<{ data: T; meta?: ListMeta }> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-  const token = tokenStore.access;
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
-  }
-
-  let response: Response;
-  try {
-    response = await fetch(buildUrl(path, options.query), {
+  const doFetch = (token: string | null) => {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    return fetch(buildUrl(path, options.query), {
       method,
       headers,
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
     });
+  };
+
+  let response: Response;
+  try {
+    response = await doFetch(tokenStore.access);
   } catch {
     throw new ApiError('NETWORK_ERROR', 'Impossible de joindre le serveur. Vérifiez votre connexion.', 0);
+  }
+
+  // Access token expired: refresh once and replay the original request.
+  if (
+    response.status === 401 &&
+    path !== '/auth/refresh' &&
+    path !== '/auth/login' &&
+    tokenStore.refresh
+  ) {
+    const newToken = await refreshAccessToken();
+    if (newToken) {
+      try {
+        response = await doFetch(newToken);
+      } catch {
+        throw new ApiError('NETWORK_ERROR', 'Impossible de joindre le serveur. Vérifiez votre connexion.', 0);
+      }
+    }
   }
 
   // 204 No Content

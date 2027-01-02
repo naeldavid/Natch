@@ -21,6 +21,7 @@ const STATUS_OPTIONS = [
   { value: 'cancelled', label: 'Annulées' },
   { value: 'refunded', label: 'Remboursées' },
   { value: 'disputed', label: 'En litige' },
+  { value: 'rejected', label: 'Rejetées' },
 ];
 
 export function BookingsPage() {

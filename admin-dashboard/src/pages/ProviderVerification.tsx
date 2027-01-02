@@ -45,6 +45,11 @@ export function ProviderVerificationPage() {
     queryClient.invalidateQueries({ queryKey: ['overview'] });
   };
 
+  const openDocModal = (next: { doc: VerificationDocument; decision: 'approved' | 'rejected' }) => {
+    setDocNote('');
+    setDocModal(next);
+  };
+
   const docDecisionMutation = useMutation({
     mutationFn: ({ docId, decision, note }: { docId: string; decision: 'approved' | 'rejected'; note?: string }) =>
       api.post(`/admin/providers/${id}/verification/documents/${docId}`, { decision, note }),
@@ -152,13 +157,13 @@ export function ProviderVerificationPage() {
                         <>
                           <Button
                             variant="secondary"
-                            onClick={() => setDocModal({ doc, decision: 'approved' })}
+                            onClick={() => openDocModal({ doc, decision: 'approved' })}
                           >
                             Approuver
                           </Button>
                           <Button
                             variant="danger"
-                            onClick={() => setDocModal({ doc, decision: 'rejected' })}
+                            onClick={() => openDocModal({ doc, decision: 'rejected' })}
                           >
                             Refuser
                           </Button>

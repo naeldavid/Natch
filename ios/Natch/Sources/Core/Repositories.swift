@@ -152,7 +152,10 @@ struct CatalogRepository {
     }
 
     func serviceDetail(_ id: String) async throws -> ServiceDetail {
-        try await api.send(APIRequest("services/\(id)", requiresAuth: false), as: ServiceDetailResponse.self).service
+        try await api.send(
+            APIRequest("services/\(id)", requiresAuth: false, attachAuthIfAvailable: true),
+            as: ServiceDetailResponse.self
+        ).service
     }
 
     func slots(serviceId: String, from: String, to: String) async throws -> [AvailabilitySlot] {

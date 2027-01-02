@@ -230,6 +230,8 @@ export interface ServiceListItem {
   estimatedDurationMinutes: number | null;
   isFeatured: boolean;
   viewCount: number;
+  moderationStatus?: string;
+  isActive?: boolean;
   primaryImage: string | null;
   category: { id: string; nameFr: string; slug: string } | null;
   provider: {
@@ -270,6 +272,10 @@ function mapServiceListItem(row: Record<string, unknown>): ServiceListItem {
     estimatedDurationMinutes: (row.estimated_duration_minutes as number | null) ?? null,
     isFeatured: row.is_featured as boolean,
     viewCount: row.view_count as number,
+    ...(row.moderation_status !== undefined
+      ? { moderationStatus: row.moderation_status as string }
+      : {}),
+    ...(row.is_active !== undefined ? { isActive: row.is_active as boolean } : {}),
     primaryImage: primary?.image_url ?? null,
     category: categoryRow
       ? { id: categoryRow.id, nameFr: categoryRow.name_fr, slug: categoryRow.slug }
@@ -291,7 +297,7 @@ function mapServiceListItem(row: Record<string, unknown>): ServiceListItem {
 
 const SERVICE_LIST_SELECT = `
   id, title_fr, description_fr, pricing_model, base_price_xof, currency,
-  estimated_duration_minutes, is_featured, view_count, created_at,
+  estimated_duration_minutes, is_featured, view_count, moderation_status, is_active, created_at,
   images:service_images ( image_url, is_primary, display_order ),
   categories ( id, name_fr, slug ),
   provider_profiles ( id, business_name, city, avatar_url, verification_status, average_rating, total_reviews )
@@ -300,7 +306,10 @@ const SERVICE_LIST_SELECT = `
 export async function searchServices(
   supabase: AdminClient,
   params: ServiceSearchParams,
-): Promise<{ data: ServiceListItem[]; meta: { cursor: string | null; hasMore: boolean; limit: number } }> {
+): Promise<{
+  data: ServiceListItem[];
+  meta: { pagination: { cursor: string | null; hasMore: boolean; limit: number } };
+}> {
   const limit = Math.min(params.limit ?? 20, 50);
 
   let query = supabase
@@ -375,9 +384,11 @@ export async function searchServices(
   return {
     data: items.map((r) => mapServiceListItem(r as unknown as Record<string, unknown>)),
     meta: {
-      cursor: hasMore ? (items[items.length - 1]?.created_at as string) ?? null : null,
-      hasMore,
-      limit,
+      pagination: {
+        cursor: hasMore ? (items[items.length - 1]?.created_at as string) ?? null : null,
+        hasMore,
+        limit,
+      },
     },
   };
 }

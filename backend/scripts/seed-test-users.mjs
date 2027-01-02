@@ -30,14 +30,37 @@ dotenv.config({ path: new URL('../.env', import.meta.url) });
 // SAFETY GUARDS — Prevent accidental execution in production
 // ============================================================================
 
+const LOCAL_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]']);
+const DEFAULT_PORTS = { 'http:': 80, 'https:': 443 };
+
 /**
- * Validates that the seed script is running in a safe development environment.
- * Throws an error if any safety condition is not met.
+ * Extract an explicitly written port from the raw URL authority.
+ * `new URL()` normalizes away default ports (http:80 / https:443) and accepts
+ * `:0`, so we inspect the raw authority to reject those ambiguous forms.
  */
-async function validateSeedEnvironment() {
-  // 1. Require explicit opt-in via environment variable
-  const allowSeed = process.env.ALLOW_SEED;
-  if (allowSeed !== 'true' && allowSeed !== '1') {
+function extractExplicitPort(rawUrl) {
+  const match = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/([^/?#]*)/.exec(rawUrl);
+  if (!match) return undefined;
+  const authority = match[1];
+  if (authority.startsWith('[')) {
+    const end = authority.indexOf(']');
+    if (end === -1) return undefined;
+    const rest = authority.slice(end + 1);
+    if (!rest.startsWith(':')) return undefined;
+    return rest.slice(1);
+  }
+  const colon = authority.lastIndexOf(':');
+  if (colon === -1) return undefined;
+  return authority.slice(colon + 1);
+}
+
+/**
+ * Pure seed target validation. Used by the seed entrypoint and by dev-local
+ * before any database/Auth call is made. Returns the validated hostname.
+ */
+export function validateSeedTarget(options = {}) {
+  const allowSeed = options.allowSeed;
+  if (allowSeed !== true && allowSeed !== 'true' && allowSeed !== '1') {
     throw new Error(
       'Seed script execution blocked: ALLOW_SEED environment variable not set.\n' +
       'This script creates demo accounts and financial records.\n' +
@@ -46,8 +69,7 @@ async function validateSeedEnvironment() {
     );
   }
 
-  // 2. Refuse to run in production NODE_ENV
-  const nodeEnv = process.env.NODE_ENV?.toLowerCase();
+  const nodeEnv = String(options.nodeEnv ?? '').toLowerCase();
   if (nodeEnv === 'production' || nodeEnv === 'prod') {
     throw new Error(
       'Seed script execution blocked: NODE_ENV is set to production.\n' +
@@ -55,77 +77,148 @@ async function validateSeedEnvironment() {
     );
   }
 
-  // 3. Validate Supabase URL is local/development
-  const supabaseUrl = process.env.SUPABASE_URL || '';
-  const allowedHosts = [
-    'localhost',
-    '127.0.0.1',
-    '0.0.0.0',
-    '[::1]',
-    '.local',
-  ];
-  
-  let isAllowedHost = false;
+  const rawUrl = options.url ?? '';
+  if (typeof rawUrl !== 'string' || rawUrl.length === 0 || rawUrl.trim() !== rawUrl) {
+    throw new Error('Invalid SUPABASE_URL');
+  }
+
+  let parsedUrl;
   try {
-    const url = new URL(supabaseUrl);
-    const hostname = url.hostname.toLowerCase();
-    isAllowedHost = allowedHosts.some(host => hostname === host || hostname.endsWith(host));
-    // Also allow explicit Supabase local development patterns
-    if (hostname.includes('supabase') && (hostname.includes('local') || hostname.includes('dev'))) {
-      isAllowedHost = true;
-    }
+    parsedUrl = new URL(rawUrl);
   } catch {
     throw new Error('Invalid SUPABASE_URL');
   }
-  
-  if (!isAllowedHost) {
+
+  if (parsedUrl.username || parsedUrl.password) {
+    throw new Error('SUPABASE_URL must not contain embedded credentials');
+  }
+
+  const protocol = parsedUrl.protocol;
+  if (protocol !== 'http:' && protocol !== 'https:') {
+    throw new Error('SUPABASE_URL must use http or https');
+  }
+
+  const explicitPort = extractExplicitPort(rawUrl);
+  const port = parsedUrl.port;
+  if (port === '0' || explicitPort === '0' || (explicitPort !== undefined && /^0+$/.test(explicitPort))) {
+    throw new Error('SUPABASE_URL must not use port 0');
+  }
+  if (explicitPort !== undefined) {
+    if (!/^\d+$/.test(explicitPort)) {
+      throw new Error('Invalid SUPABASE_URL');
+    }
+    const numericPort = Number(explicitPort);
+    if (!Number.isInteger(numericPort) || numericPort < 1 || numericPort > 65535) {
+      throw new Error('Invalid SUPABASE_URL');
+    }
+    if (numericPort === DEFAULT_PORTS[protocol]) {
+      throw new Error('SUPABASE_URL must not use an ambiguous default port');
+    }
+  }
+
+  const hostname = parsedUrl.hostname.toLowerCase();
+  const remoteDevEnabled = options.remoteDev === true || options.remoteDev === 'true';
+  const remoteHostsRaw = Array.isArray(options.remoteHosts)
+    ? options.remoteHosts
+    : String(options.remoteHosts ?? '').split(',');
+  const remoteAllowlist = new Set(
+    remoteHostsRaw.map((h) => String(h).trim().toLowerCase()).filter(Boolean)
+  );
+
+  let isAllowedHost = false;
+  if (LOCAL_HOSTNAMES.has(hostname)) {
+    isAllowedHost = true;
+  } else if (remoteDevEnabled && remoteAllowlist.has(hostname)) {
+    isAllowedHost = true;
+  } else {
+    const allowed = Array.from(LOCAL_HOSTNAMES).join(', ');
+    const remote = remoteDevEnabled
+      ? Array.from(remoteAllowlist).join(', ') || '(empty SEED_REMOTE_HOSTS)'
+      : '(none — SEED_REMOTE_DEV not enabled)';
     throw new Error(
-      `Seed script execution blocked: SUPABASE_URL (${supabaseUrl}) does not appear to be a local/development instance.\n` +
-      'This script must only run against local or explicitly approved development Supabase projects.\n' +
-      'Allowed patterns: localhost, 127.0.0.1, *.local, *.dev.supabase.co'
+      `Seed script execution blocked: SUPABASE_URL host "${hostname}" is not a trusted destination.\n` +
+      `Allowed local hosts: ${allowed}\n` +
+      `Allowed remote hosts (SEED_REMOTE_DEV): ${remote}\n` +
+      `To seed a remote development project, set SEED_REMOTE_DEV=true and add the exact hostname to SEED_REMOTE_HOSTS (comma-separated).\n` +
+      `Production Supabase projects are never allowed.`
     );
   }
 
-  // 4. Verify SERVICE_ROLE_KEY is present but warn if it looks like a production key
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+  const serviceKey = options.serviceKey ?? '';
   if (!serviceKey) {
     throw new Error('SUPABASE_SERVICE_ROLE_KEY is required');
   }
-  // Production keys are typically longer and have specific patterns
-  // This is a heuristic warning, not a block
-  if (serviceKey.length > 200 && !serviceKey.includes('local') && !serviceKey.includes('dev')) {
-    console.warn('⚠️  Warning: SUPABASE_SERVICE_ROLE_KEY appears to be a production key. Proceeding due to ALLOW_SEED.');
+
+  const testPassword = options.testPassword ?? '';
+  if (!testPassword) {
+    throw new Error('TEST_USER_PASSWORD environment variable is required. No default password for safety.');
   }
+
+  return {
+    hostname,
+    remoteDevEnabled,
+    isLocal: LOCAL_HOSTNAMES.has(hostname),
+    url: parsedUrl,
+  };
+}
+
+/**
+ * Validates that the seed script is running in a safe development environment.
+ * Throws an error if any safety condition is not met.
+ */
+export async function validateSeedEnvironment() {
+  const supabaseUrl = process.env.SUPABASE_URL || '';
+  const allowSeed = process.env.ALLOW_SEED;
+  const result = validateSeedTarget({
+    url: supabaseUrl,
+    allowSeed,
+    nodeEnv: process.env.NODE_ENV,
+    remoteDev: process.env.SEED_REMOTE_DEV,
+    remoteHosts: process.env.SEED_REMOTE_HOSTS,
+    serviceKey: process.env.SUPABASE_SERVICE_ROLE_KEY,
+    testPassword: process.env.TEST_USER_PASSWORD,
+  });
 
   console.log('✅ Seed environment validation passed');
   console.log(`   NODE_ENV: ${process.env.NODE_ENV || 'development'}`);
   console.log(`   SUPABASE_URL: ${supabaseUrl}`);
   console.log(`   ALLOW_SEED: ${allowSeed}`);
+  if (result.remoteDevEnabled) {
+    console.log(`   SEED_REMOTE_DEV: true (remote host: ${result.hostname})`);
+  }
+  return result;
 }
-
-export { validateSeedEnvironment };
 
 /**
  * Protects existing user accounts from unsafe modifications.
  * Returns true if the account is new, false if it exists and was protected.
  */
 async function protectExistingUser(supabase, email, role) {
-  const { data: existing } = await supabase.auth.admin.listUsers({ page: 1, perPage: 1000 });
-  const user = existing.users.find(u => u.email?.toLowerCase() === email.toLowerCase());
-  
+  let user = null;
+  for (let page = 1; ; page += 1) {
+    const { data: existing } = await supabase.auth.admin.listUsers({ page, perPage: 200 });
+    const users = existing?.users ?? [];
+    const match = users.find((u) => u.email?.toLowerCase() === email.toLowerCase());
+    if (match) {
+      user = match;
+      break;
+    }
+    if (users.length < 200) break;
+  }
+
   if (user) {
     console.log(`⚠️  User ${email} already exists — protecting from unsafe modifications`);
     console.log(`   Existing role (auth): ${user.app_metadata?.role || user.user_metadata?.role || 'unknown'}`);
     console.log(`   Email confirmed: ${user.email_confirmed_at ? 'yes' : 'no'}`);
     console.log(`   Created: ${user.created_at}`);
-    
+
     // Also check public.users table for role
     const { data: publicUser } = await supabase
       .from('users')
       .select('role, suspended_at, suspended_reason, is_active')
       .eq('id', user.id)
       .maybeSingle();
-    
+
     if (publicUser) {
       console.log(`   Existing role (public): ${publicUser.role}`);
       // Check if the user has admin role - never downgrade (check both auth and public)
@@ -133,7 +226,7 @@ async function protectExistingUser(supabase, email, role) {
       if ((authRole === 'admin' || publicUser.role === 'admin') && role !== 'admin') {
         throw new Error(`Refusing to downgrade admin user ${email} to ${role}`);
       }
-      
+
       // Check if user is suspended - never silently reactivate
       if (publicUser.suspended_at && publicUser.is_active === false) {
         throw new Error(
@@ -146,10 +239,10 @@ async function protectExistingUser(supabase, email, role) {
       // Fallback: check auth metadata if public.users not found
       throw new Error(`Refusing to downgrade admin user ${email} to ${role}`);
     }
-    
+
     return false; // User exists, was protected
   }
-  
+
   return true; // New user, safe to create
 }
 
@@ -160,16 +253,11 @@ export { protectExistingUser };
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SERVICE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
-if (!SUPABASE_URL || !SERVICE_KEY) {
-  console.error('SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be set in backend/.env');
-  process.exit(1);
-}
-
 const PASSWORD = process.env.TEST_USER_PASSWORD; // No default — must be explicitly set
 
-const supabase = createClient(SUPABASE_URL, SERVICE_KEY, {
-  auth: { autoRefreshToken: false, persistSession: false },
-});
+// Created lazily in main() AFTER environment safety validation so importing
+// this module (or failing a guard) never touches Auth/DB.
+let supabase = null;
 
 const ACCOUNTS = [
   {
@@ -1592,9 +1680,16 @@ async function ensureDemoDiscussions({ clientUser, providerUser, bookings }) {
 }
 
 async function main() {
-  // Run all safety validations before any database/Auth operations
+  // Run all safety validations before creating any client or mutating DB/Auth.
   await validateSeedEnvironment();
-  
+
+  if (!SUPABASE_URL || !SERVICE_KEY) {
+    throw new Error('SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be set in backend/.env');
+  }
+  supabase = createClient(SUPABASE_URL, SERVICE_KEY, {
+    auth: { autoRefreshToken: false, persistSession: false },
+  });
+
   console.log(`Seeding Natch demo dataset against ${SUPABASE_URL}`);
   const authUsers = {};
 

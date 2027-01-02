@@ -260,6 +260,112 @@ final class APIClientTests: XCTestCase {
         XCTAssertNil(keychain.getAccessToken())
     }
 
+    // MARK: - Concurrent refresh single-flight
+
+    func testConcurrentExpiredTokenRequestsShareSingleRefresh() async throws {
+        keychain.setAccessToken(makeJWT(expiry: Date().addingTimeInterval(-3600)))
+        keychain.setRefreshToken("refresh-token-1")
+        let refreshCalls = LockedCounter()
+
+        MockURLProtocol.handler = { request in
+            if request.url?.path.contains("auth/refresh") == true {
+                refreshCalls.increment()
+                usleep(150_000)
+                let body = #"{ "data": { "session": { "access_token": "new-jwt-token", "refresh_token": "refresh-token-2", "expires_in": 3600 } } }"#
+                return (MockURLProtocol.response(request), Data(body.utf8))
+            }
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer new-jwt-token")
+            return (MockURLProtocol.response(request), Fixtures.dataEnvelope("{ \"user\": \(Fixtures.userJSON) }"))
+        }
+
+        async let first = client.send(APIRequest("auth/me"), as: UserResponse.self)
+        async let second = client.send(APIRequest("auth/me"), as: UserResponse.self)
+        let (user1, user2) = try await (first, second)
+
+        XCTAssertEqual(user1.user.id, "user-1")
+        XCTAssertEqual(user2.user.id, "user-1")
+        XCTAssertEqual(refreshCalls.value, 1)
+        XCTAssertEqual(keychain.getRefreshToken(), "refresh-token-2")
+    }
+
+    func testConcurrent401sShareSingleRefreshAndRetry() async throws {
+        // Opaque token so the 401 response (not proactive expiry) drives refresh.
+        keychain.setAccessToken("stale-token")
+        keychain.setRefreshToken("refresh-token-1")
+        let refreshCalls = LockedCounter()
+
+        MockURLProtocol.handler = { request in
+            if request.url?.path.contains("auth/refresh") == true {
+                refreshCalls.increment()
+                usleep(200_000)
+                let body = #"{ "data": { "session": { "access_token": "fresh-token", "refresh_token": "refresh-token-2", "expires_in": 3600 } } }"#
+                return (MockURLProtocol.response(request), Data(body.utf8))
+            }
+            if request.value(forHTTPHeaderField: "Authorization") == "Bearer fresh-token" {
+                return (MockURLProtocol.response(request), Fixtures.dataEnvelope("{ \"user\": \(Fixtures.userJSON) }"))
+            }
+            return (
+                MockURLProtocol.response(request, status: 401),
+                Fixtures.errorEnvelope(code: "UNAUTHENTICATED", message: "Token expiré")
+            )
+        }
+
+        async let first = client.send(APIRequest("auth/me"), as: UserResponse.self)
+        async let second = client.send(APIRequest("auth/me"), as: UserResponse.self)
+        let (user1, user2) = try await (first, second)
+
+        XCTAssertEqual(user1.user.id, "user-1")
+        XCTAssertEqual(user2.user.id, "user-1")
+        XCTAssertEqual(refreshCalls.value, 1)
+        XCTAssertEqual(keychain.getAccessToken(), "fresh-token")
+        XCTAssertEqual(keychain.getRefreshToken(), "refresh-token-2")
+    }
+
+    func testConcurrent401sShareSingleFailedRefresh() async {
+        keychain.setAccessToken("stale-token")
+        keychain.setRefreshToken("bad-refresh")
+        let refreshCalls = LockedCounter()
+        let unauthenticatedNotified = LockedFlag()
+        client.onUnauthenticated = { unauthenticatedNotified.set() }
+
+        MockURLProtocol.handler = { request in
+            if request.url?.path.contains("auth/refresh") == true {
+                refreshCalls.increment()
+                usleep(150_000)
+                return (
+                    MockURLProtocol.response(request, status: 401),
+                    Fixtures.errorEnvelope(code: "UNAUTHENTICATED", message: "Refresh invalide")
+                )
+            }
+            return (
+                MockURLProtocol.response(request, status: 401),
+                Fixtures.errorEnvelope(code: "UNAUTHENTICATED", message: "Token expiré")
+            )
+        }
+
+        async let first = self.resultOfUnauthorizedCall()
+        async let second = self.resultOfUnauthorizedCall()
+        let results = await (first, second)
+
+        XCTAssertEqual(results.0, true)
+        XCTAssertEqual(results.1, true)
+        XCTAssertEqual(refreshCalls.value, 1)
+        XCTAssertTrue(unauthenticatedNotified.value)
+        XCTAssertNil(keychain.getAccessToken())
+        XCTAssertNil(keychain.getRefreshToken())
+    }
+
+    private func resultOfUnauthorizedCall() async -> Bool {
+        do {
+            _ = try await client.send(APIRequest("auth/me"), as: UserResponse.self)
+            return false
+        } catch let error as APIError {
+            return error.isUnauthorized
+        } catch {
+            return false
+        }
+    }
+
     // MARK: - Idempotency
 
     func testIdempotencyKeyHeaderIsSent() async throws {
@@ -329,5 +435,17 @@ private final class LockedFlag: @unchecked Sendable {
 
     func set() {
         lock.withLock { flag = true }
+    }
+}
+
+/// Thread-safe counter for concurrent test assertions.
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    var value: Int { lock.withLock { count } }
+
+    func increment() {
+        lock.withLock { count += 1 }
     }
 }

@@ -242,7 +242,7 @@ export async function submitVerificationDocument(
       file_size_bytes: input.fileSizeBytes,
       status: 'pending',
     })
-    .select('id, document_type, file_name, mime_type, file_size_bytes, status, created_at')
+    .select('id, document_type, file_path, file_name, mime_type, file_size_bytes, status, review_note, created_at')
     .single();
 
   if (error || !data) {
@@ -267,7 +267,7 @@ export async function listMyVerificationDocuments(
 
   const { data, error } = await supabase
     .from('provider_verification_documents')
-    .select('id, document_type, file_name, mime_type, file_size_bytes, status, review_note, created_at, reviewed_at')
+    .select('id, document_type, file_path, file_name, mime_type, file_size_bytes, status, review_note, created_at, reviewed_at')
     .eq('provider_id', profile.id)
     .order('created_at', { ascending: true });
 

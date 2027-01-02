@@ -10,7 +10,7 @@ Natch/
 │   ├── src/             Modular source (auth, users, providers, services, bookings,
 │   │                    payments, reviews, messaging, notifications, admin, platform)
 │   └── supabase/
-│       ├── migrations/  11 version-controlled SQL migrations (clean-database ready)
+│       ├── migrations/  13 version-controlled SQL migrations (clean-database ready)
 │       └── tests/       RLS + booking-RPC test suites (run against local PostgreSQL)
 ├── admin-dashboard/     React + TypeScript (Vite) administration dashboard
 ├── ios/                 SwiftUI iOS app (customer + provider experiences)

@@ -7,6 +7,7 @@ final class MockURLProtocol: URLProtocol {
 
     /// Records every request the client made, for assertions.
     nonisolated(unsafe) static var recordedRequests: [URLRequest] = []
+    private static let recordLock = NSLock()
 
     override class func canInit(with request: URLRequest) -> Bool {
         true
@@ -21,7 +22,7 @@ final class MockURLProtocol: URLProtocol {
     }
 
     override func startLoading() {
-        Self.recordedRequests.append(request)
+        Self.recordLock.withLock { Self.recordedRequests.append(request) }
         guard let handler = Self.handler else {
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
             return
@@ -40,7 +41,7 @@ final class MockURLProtocol: URLProtocol {
 
     static func reset() {
         handler = nil
-        recordedRequests = []
+        recordLock.withLock { recordedRequests = [] }
     }
 
     static func makeSession() -> URLSession {

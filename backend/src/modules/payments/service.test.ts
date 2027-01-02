@@ -121,16 +121,19 @@ describe('applyPaymentSucceeded — financial state machine', () => {
     expect(customerNotif!.type).toBe('payment_succeeded');
   });
 
-  it('does not confirm a booking that is not in accepted status', async () => {
+  it('refuses to capture a payment when the booking is no longer accepted', async () => {
     mock.seed('bookings', [
       { id: BOOKING_ID, status: 'pending', customer_id: CUSTOMER_ID, provider_id: PROVIDER_ID },
     ]);
     const payment = mock.getRows('payments')[0];
-    await applyPaymentSucceeded(asAdminClient(mock), payment as never, { source: 'test' });
+    await expect(
+      applyPaymentSucceeded(asAdminClient(mock), payment as never, { source: 'test' }),
+    ).rejects.toThrow();
 
-    // Payment still succeeds, but booking stays pending (conditional update)
-    expect(mock.getRows('payments')[0].status).toBe('succeeded');
+    // Payment must not be captured and booking stays pending.
+    expect(mock.getRows('payments')[0].status).toBe('pending');
     expect(mock.getRows('bookings')[0].status).toBe('pending');
+    expect(mock.getRows('financial_ledger')).toHaveLength(0);
   });
 });
 

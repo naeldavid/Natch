@@ -140,14 +140,22 @@ export async function createPaymentIntent(
   const commissionBps = await getGlobalCommissionBps(supabase);
   const split = computeSplit(booking.total_amount_xof, commissionBps);
 
-  // Idempotent replay: return the existing payment for this key.
+  // Idempotent replay: only return a payment belonging to this customer and
+  // booking. An idempotency key reused across users/bookings is a conflict —
+  // never leak the other payment's checkout details.
   const { data: existingByKey } = await supabase
     .from('payments')
-    .select('id, status, amount_xof, payment_url, expires_at, payment_provider')
+    .select('id, status, amount_xof, payment_url, expires_at, payment_provider, customer_id, booking_id')
     .eq('idempotency_key', params.idempotencyKey)
     .maybeSingle();
 
   if (existingByKey) {
+    if (
+      existingByKey.customer_id !== params.userId ||
+      existingByKey.booking_id !== params.bookingId
+    ) {
+      throw new ConflictError('Clé d\'idempotence déjà utilisée pour un autre paiement');
+    }
     return {
       paymentId: existingByKey.id,
       status: existingByKey.status,
@@ -180,6 +188,19 @@ export async function createPaymentIntent(
     };
   }
 
+  // Release any expired active attempt so the partial unique index allows a
+  // fresh payment attempt for this booking.
+  await supabase
+    .from('payments')
+    .update({
+      status: 'failed',
+      failed_at: new Date().toISOString(),
+      failure_reason: 'expired',
+    })
+    .eq('booking_id', params.bookingId)
+    .in('status', ['created', 'pending'])
+    .lt('expires_at', new Date().toISOString());
+
   // Create the payment record with the server-computed snapshot.
   const { data: payment, error: insertError } = await supabase
     .from('payments')
@@ -204,6 +225,49 @@ export async function createPaymentIntent(
     .single();
 
   if (insertError || !payment) {
+    // A concurrent request may have created the active payment or used the
+    // same idempotency key; return the winner instead of failing spuriously.
+    if (insertError?.code === '23505') {
+      const { data: racedByKey } = await supabase
+        .from('payments')
+        .select('id, status, amount_xof, payment_url, expires_at, payment_provider, customer_id, booking_id')
+        .eq('idempotency_key', params.idempotencyKey)
+        .maybeSingle();
+      if (racedByKey) {
+        if (
+          racedByKey.customer_id !== params.userId ||
+          racedByKey.booking_id !== params.bookingId
+        ) {
+          throw new ConflictError('Clé d\'idempotence déjà utilisée pour un autre paiement');
+        }
+        return {
+          paymentId: racedByKey.id,
+          status: racedByKey.status,
+          amountXof: racedByKey.amount_xof,
+          checkoutUrl: racedByKey.payment_url,
+          expiresAt: racedByKey.expires_at,
+          provider: racedByKey.payment_provider,
+        };
+      }
+      const { data: racedActive } = await supabase
+        .from('payments')
+        .select('id, status, amount_xof, payment_url, expires_at, payment_provider')
+        .eq('booking_id', params.bookingId)
+        .in('status', ['created', 'pending'])
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (racedActive) {
+        return {
+          paymentId: racedActive.id,
+          status: racedActive.status,
+          amountXof: racedActive.amount_xof,
+          checkoutUrl: racedActive.payment_url,
+          expiresAt: racedActive.expires_at,
+          provider: racedActive.payment_provider,
+        };
+      }
+    }
     logger.error({ err: insertError }, 'Failed to create payment record');
     throw new InternalError('Échec de la création du paiement');
   }
@@ -333,14 +397,20 @@ export async function getPaymentDetail(
   }
 
   const booking = Array.isArray(payment.booking) ? payment.booking[0] : payment.booking;
-  if (
-    !params.isAdmin &&
-    booking &&
-    booking.customer_id !== params.userId &&
-    booking.provider_id !== params.userId
-  ) {
-    // RLS would already hide it; this is defense in depth for user-id vs provider-id.
-    throw new AuthorizationError('Accès refusé à ce paiement');
+  if (!params.isAdmin) {
+    let allowed = booking?.customer_id === params.userId;
+    if (!allowed && booking?.provider_id) {
+      const { data: providerProfile } = await supabase
+        .from('provider_profiles')
+        .select('id')
+        .eq('id', booking.provider_id)
+        .eq('user_id', params.userId)
+        .maybeSingle();
+      allowed = Boolean(providerProfile);
+    }
+    if (!allowed) {
+      throw new AuthorizationError('Accès refusé à ce paiement');
+    }
   }
 
   return {
@@ -447,7 +517,46 @@ export async function applyPaymentSucceeded(
     return false; // already applied
   }
 
-  // 1. Flip payment status (conditional — only the first writer wins).
+  // Never accept a provider confirmation for a different amount than the
+  // server-side payment snapshot.
+  if (
+    providerInfo.amountXof !== undefined &&
+    providerInfo.amountXof !== null &&
+    providerInfo.amountXof !== payment.amount_xof
+  ) {
+    logger.error(
+      { paymentId: payment.id, expected: payment.amount_xof, reported: providerInfo.amountXof },
+      'Provider reported mismatched payment amount',
+    );
+    throw new PaymentError('Montant confirmé par le fournisseur incohérent');
+  }
+
+  // 1. Confirm the booking first (accepted -> confirmed). If the booking is
+  // no longer awaitable (cancelled, pending, ...), do not capture the payment.
+  const { data: confirmedBooking, error: bookingError } = await supabase
+    .from('bookings')
+    .update({ status: 'confirmed', confirmed_at: new Date().toISOString() })
+    .eq('id', payment.booking_id)
+    .eq('status', 'accepted')
+    .select('id');
+
+  if (bookingError) {
+    throw new InternalError('Échec de la confirmation de la réservation');
+  }
+
+  const bookingTransitioned = Boolean(confirmedBooking && confirmedBooking.length > 0);
+  if (!bookingTransitioned) {
+    const { data: currentBooking } = await supabase
+      .from('bookings')
+      .select('status')
+      .eq('id', payment.booking_id)
+      .maybeSingle();
+    if (currentBooking?.status !== 'confirmed') {
+      throw new ConflictError('La réservation n\'est plus en attente de paiement');
+    }
+  }
+
+  // 2. Flip payment status (conditional — only the first writer wins).
   const { data: updated, error: updateError } = await supabase
     .from('payments')
     .update({
@@ -463,11 +572,27 @@ export async function applyPaymentSucceeded(
   if (updateError) {
     throw new InternalError('Échec de la mise à jour du paiement');
   }
-  if (!updated || updated.length === 0) {
-    return false; // concurrent writer already applied it
+
+  const paymentTransitioned = Boolean(updated && updated.length > 0);
+  if (!paymentTransitioned) {
+    const { data: currentPayment } = await supabase
+      .from('payments')
+      .select('status')
+      .eq('id', payment.id)
+      .maybeSingle();
+    if (
+      !currentPayment ||
+      !['succeeded', 'partially_refunded', 'refunded'].includes(currentPayment.status)
+    ) {
+      throw new ConflictError('Le paiement a déjà été modifié');
+    }
   }
 
-  // 2. Ledger capture (idempotency keys prevent duplicates on replay).
+  if (!paymentTransitioned && !bookingTransitioned) {
+    return false; // concurrent writer already applied everything
+  }
+
+  // 3. Ledger capture (idempotency keys prevent duplicates on replay/retry).
   const bps = payment.commission_bps_snapshot ?? 0;
   const { data: paymentRow } = await supabase
     .from('payments')
@@ -486,45 +611,42 @@ export async function applyPaymentSucceeded(
     commissionBps: bps,
   });
 
-  // 3. Confirm the booking (accepted -> confirmed), conditional.
-  await supabase
-    .from('bookings')
-    .update({ status: 'confirmed', confirmed_at: new Date().toISOString() })
-    .eq('id', payment.booking_id)
-    .eq('status', 'accepted');
+  if (bookingTransitioned) {
+    await supabase.from('booking_status_history').insert({
+      booking_id: payment.booking_id,
+      from_status: 'accepted',
+      to_status: 'confirmed',
+      changed_by_role: 'system',
+      reason: `Paiement confirmé (${providerInfo.source})`,
+    });
+  }
 
-  await supabase.from('booking_status_history').insert({
-    booking_id: payment.booking_id,
-    from_status: 'accepted',
-    to_status: 'confirmed',
-    changed_by_role: 'system',
-    reason: `Paiement confirmé (${providerInfo.source})`,
-  });
+  // 4. Notifications (best effort, only for the transitioning writer).
+  if (paymentTransitioned) {
+    const { data: booking } = await supabase
+      .from('bookings')
+      .select('booking_number, provider_profile:provider_profiles!bookings_provider_id_fkey ( user_id )')
+      .eq('id', payment.booking_id)
+      .maybeSingle();
 
-  // 4. Notifications (best effort).
-  const { data: booking } = await supabase
-    .from('bookings')
-    .select('booking_number, provider_profile:provider_profiles!bookings_provider_id_fkey ( user_id )')
-    .eq('id', payment.booking_id)
-    .maybeSingle();
-
-  await createNotification(supabase, {
-    userId: payment.customer_id,
-    type: 'payment_succeeded',
-    titleFr: 'Paiement confirmé',
-    bodyFr: `Votre paiement pour la réservation ${booking?.booking_number ?? ''} est confirmé.`,
-    data: { payment_id: payment.id, booking_id: payment.booking_id },
-  });
-
-  const providerUser = extractUserId(booking?.provider_profile);
-  if (providerUser) {
     await createNotification(supabase, {
-      userId: providerUser,
-      type: 'booking_confirmed',
-      titleFr: 'Réservation payée',
-      bodyFr: `La réservation ${booking?.booking_number ?? ''} a été payée.`,
+      userId: payment.customer_id,
+      type: 'payment_succeeded',
+      titleFr: 'Paiement confirmé',
+      bodyFr: `Votre paiement pour la réservation ${booking?.booking_number ?? ''} est confirmé.`,
       data: { payment_id: payment.id, booking_id: payment.booking_id },
     });
+
+    const providerUser = extractUserId(booking?.provider_profile);
+    if (providerUser) {
+      await createNotification(supabase, {
+        userId: providerUser,
+        type: 'booking_confirmed',
+        titleFr: 'Réservation payée',
+        bodyFr: `La réservation ${booking?.booking_number ?? ''} a été payée.`,
+        data: { payment_id: payment.id, booking_id: payment.booking_id },
+      });
+    }
   }
 
   logger.info({ paymentId: payment.id, source: providerInfo.source }, 'Payment succeeded');
@@ -714,9 +836,10 @@ export async function requestRefund(
   }
 
   // Authorization: the payment's customer, its provider, or an admin.
+  let isCustomer = false;
+  let isProvider = false;
   if (!params.isAdmin) {
-    const isCustomer = payment.customer_id === params.userId;
-    let isProvider = false;
+    isCustomer = payment.customer_id === params.userId;
     if (!isCustomer) {
       const { data: providerProfile } = await supabase
         .from('provider_profiles')
@@ -728,6 +851,13 @@ export async function requestRefund(
     if (!isCustomer && !isProvider) {
       throw new AuthorizationError("Vous n'êtes pas autorisé à rembourser ce paiement");
     }
+    // Non-admin callers cannot choose arbitrary refund reasons.
+    if (isCustomer && params.reason !== 'customer_request') {
+      throw new AuthorizationError('Motif de remboursement non autorisé');
+    }
+    if (isProvider && params.reason !== 'provider_cancelled') {
+      throw new AuthorizationError('Motif de remboursement non autorisé');
+    }
   }
 
   if (!['succeeded', 'partially_refunded'].includes(payment.status)) {
@@ -738,6 +868,11 @@ export async function requestRefund(
   const amount = params.amountXof ?? remaining;
   if (!Number.isInteger(amount) || amount <= 0 || amount > remaining) {
     throw new ValidationError('Montant de remboursement invalide');
+  }
+  if (!params.isAdmin && amount !== remaining) {
+    throw new ValidationError(
+      'Seul un administrateur peut demander un remboursement partiel',
+    );
   }
 
   // Create the refund record (idempotent by key).
@@ -753,12 +888,24 @@ export async function requestRefund(
       refundId: existingRefund.id,
       status: existingRefund.status,
       amountXof: existingRefund.amount_xof,
-      manualProcessingRequired: existingRefund.status === 'pending',
+      manualProcessingRequired: ['pending', 'processing'].includes(existingRefund.status),
       message:
         existingRefund.status === 'pending'
           ? 'Remboursement en attente de traitement manuel'
           : 'Remboursement déjà enregistré',
     };
+  }
+
+  // Reserve the refund: at most one pending/processing refund per payment
+  // (also enforced by a partial unique index).
+  const { data: activeRefund } = await supabase
+    .from('refunds')
+    .select('id, status, amount_xof')
+    .eq('payment_id', payment.id)
+    .in('status', ['pending', 'processing'])
+    .maybeSingle();
+  if (activeRefund) {
+    throw new ConflictError('Un remboursement est déjà en attente de traitement pour ce paiement');
   }
 
   const { data: refund, error: refundError } = await supabase
@@ -776,6 +923,24 @@ export async function requestRefund(
     .single();
 
   if (refundError || !refund) {
+    if (refundError?.code === '23505') {
+      // Either the same request raced (return it) or another active refund won.
+      const { data: sameKey } = await supabase
+        .from('refunds')
+        .select('id, status, amount_xof')
+        .eq('idempotency_key', idempotencyKey)
+        .maybeSingle();
+      if (sameKey) {
+        return {
+          refundId: sameKey.id,
+          status: sameKey.status,
+          amountXof: sameKey.amount_xof,
+          manualProcessingRequired: ['pending', 'processing'].includes(sameKey.status),
+          message: 'Remboursement déjà enregistré',
+        };
+      }
+      throw new ConflictError('Un remboursement est déjà en attente de traitement pour ce paiement');
+    }
     logger.error({ err: refundError }, 'Failed to create refund record');
     throw new InternalError('Échec de la création du remboursement');
   }
@@ -861,32 +1026,75 @@ async function finalizeRefund(
     return; // already finalized
   }
 
+  // Optimistically update the payment's refunded total using the freshest
+  // row so concurrent/stale refunds can never overwrite each other.
+  interface LatestPaymentRow {
+    amount_xof: number;
+    refunded_amount_xof: number;
+    status: string;
+    commission_bps_snapshot: number | null;
+    booking_id: string;
+    customer_id: string;
+    provider_id: string;
+  }
+  let latest: LatestPaymentRow | null = null;
+  let newRefundedTotal = 0;
+  let paymentStatus = 'partially_refunded';
+  let updatedPayment = false;
+
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const { data: current, error: fetchError } = await supabase
+      .from('payments')
+      .select('amount_xof, refunded_amount_xof, status, commission_bps_snapshot, booking_id, customer_id, provider_id')
+      .eq('id', params.payment.id)
+      .maybeSingle();
+    if (fetchError || !current) {
+      throw new InternalError('Paiement introuvable pour le remboursement');
+    }
+    latest = current as LatestPaymentRow;
+    newRefundedTotal = latest.refunded_amount_xof + params.amount;
+    if (newRefundedTotal > latest.amount_xof) {
+      throw new ConflictError('Le montant remboursé dépasse le paiement');
+    }
+    paymentStatus =
+      newRefundedTotal >= latest.amount_xof ? 'refunded' : 'partially_refunded';
+
+    const { data: updatedPaymentRow, error: paymentUpdateError } = await supabase
+      .from('payments')
+      .update({
+        refunded_amount_xof: newRefundedTotal,
+        status: paymentStatus,
+      })
+      .eq('id', params.payment.id)
+      .eq('refunded_amount_xof', latest.refunded_amount_xof)
+      .select('id');
+
+    if (paymentUpdateError) {
+      throw new InternalError('Échec de la mise à jour du paiement');
+    }
+    if (updatedPaymentRow && updatedPaymentRow.length > 0) {
+      updatedPayment = true;
+      break;
+    }
+  }
+
+  if (!updatedPayment || !latest) {
+    throw new ConflictError('Le paiement a été modifié concurremment; réessayez');
+  }
+
   const split = computeRefundSplit(
     params.amount,
-    params.payment.amount_xof,
-    params.payment.commission_bps_snapshot,
+    latest.amount_xof,
+    latest.commission_bps_snapshot,
   );
-
-  // Update the payment's refunded total + status.
-  const newRefundedTotal = params.payment.refunded_amount_xof + params.amount;
-  const paymentStatus =
-    newRefundedTotal >= params.payment.amount_xof ? 'refunded' : 'partially_refunded';
-
-  await supabase
-    .from('payments')
-    .update({
-      refunded_amount_xof: newRefundedTotal,
-      status: paymentStatus,
-    })
-    .eq('id', params.payment.id);
 
   // Balanced ledger entries (idempotent).
   await recordRefund(supabase, {
     refundId: params.refundId,
     paymentId: params.payment.id,
-    bookingId: params.payment.booking_id,
-    providerId: params.payment.provider_id,
-    customerId: params.payment.customer_id,
+    bookingId: latest.booking_id,
+    providerId: latest.provider_id,
+    customerId: latest.customer_id,
     refundXof: params.amount,
     commissionShareXof: split.commissionAmountXof,
     providerShareXof: split.providerAmountXof,
@@ -894,23 +1102,35 @@ async function finalizeRefund(
 
   // Full refund => booking becomes refunded (unless already terminal).
   if (paymentStatus === 'refunded') {
-    await supabase
+    const { data: bookingBefore } = await supabase
       .from('bookings')
-      .update({ status: 'refunded' })
-      .eq('id', params.payment.booking_id)
-      .in('status', ['accepted', 'confirmed', 'in_progress', 'cancelled', 'disputed', 'completed']);
+      .select('status')
+      .eq('id', latest.booking_id)
+      .maybeSingle();
+    const fromStatus = bookingBefore?.status as string | undefined;
 
-    await supabase.from('booking_status_history').insert({
-      booking_id: params.payment.booking_id,
-      from_status: null,
-      to_status: 'refunded',
-      changed_by_role: 'system',
-      reason: 'Remboursement intégral',
-    });
+    if (fromStatus && fromStatus !== 'refunded') {
+      const { data: updatedBooking } = await supabase
+        .from('bookings')
+        .update({ status: 'refunded' })
+        .eq('id', latest.booking_id)
+        .eq('status', fromStatus)
+        .select('id');
+
+      if (updatedBooking && updatedBooking.length > 0) {
+        await supabase.from('booking_status_history').insert({
+          booking_id: latest.booking_id,
+          from_status: fromStatus,
+          to_status: 'refunded',
+          changed_by_role: 'system',
+          reason: 'Remboursement intégral',
+        });
+      }
+    }
   }
 
   await createNotification(supabase, {
-    userId: params.payment.customer_id,
+    userId: latest.customer_id,
     type: 'refund_succeeded',
     titleFr: 'Remboursement effectué',
     bodyFr: `Un remboursement de ${params.amount.toLocaleString('fr-SN')} FCFA a été effectué.`,
@@ -1002,106 +1222,58 @@ export async function requestPayout(
     );
   }
 
-  const balance = await getProviderBalance(supabase, providerProfile.id);
-  if (input.amountXof > balance.available_xof) {
-    throw new ConflictError(
-      `Solde disponible insuffisant (${balance.available_xof.toLocaleString('fr-SN')} FCFA)`,
-    );
+  // Atomic allocation + idempotency + balance check in one transaction
+  // (serialized per provider with an advisory lock in SQL).
+  const { data: rpcData, error: rpcError } = await supabase.rpc('create_payout_request', {
+    p_provider_id: providerProfile.id,
+    p_amount_xof: input.amountXof,
+    p_idempotency_key: input.idempotencyKey,
+    p_payment_provider: account.payment_provider ?? 'paydunya',
+    p_requested_by: input.userId,
+  });
+
+  if (rpcError) {
+    const message = rpcError.message ?? '';
+    if (message.includes('INSUFFICIENT_BALANCE')) {
+      const balance = await getProviderBalance(supabase, providerProfile.id);
+      throw new ConflictError(
+        `Solde disponible insuffisant (${balance.available_xof.toLocaleString('fr-SN')} FCFA)`,
+      );
+    }
+    if (message.includes('PAYOUT_EXCEEDS_AVAILABLE')) {
+      throw new ConflictError(
+        'Le montant demandé dépasse le total décaissable de vos paiements confirmés',
+      );
+    }
+    if (message.includes('INVALID_PAYOUT_AMOUNT')) {
+      throw new ValidationError('Montant invalide');
+    }
+    logger.error({ err: rpcError }, 'Failed to create payout');
+    throw new InternalError('Échec de la création du décaissement');
   }
 
-  // Idempotent replay
-  const { data: existingPayout } = await supabase
-    .from('payouts')
-    .select('id, status, amount_xof')
-    .eq('provider_id', providerProfile.id)
-    .contains('metadata', { idempotency_key: input.idempotencyKey })
-    .maybeSingle();
+  const payoutRow = (Array.isArray(rpcData) ? rpcData[0] : rpcData) as
+    | { payout_id: string; status: string; amount_xof: number; created: boolean }
+    | undefined;
+  if (!payoutRow) {
+    throw new InternalError('Échec de la création du décaissement');
+  }
 
-  if (existingPayout) {
+  if (!payoutRow.created) {
     return {
-      payoutId: existingPayout.id,
-      status: existingPayout.status,
-      amountXof: existingPayout.amount_xof,
-      manualProcessingRequired: ['pending', 'processing'].includes(existingPayout.status),
+      payoutId: payoutRow.payout_id,
+      status: payoutRow.status,
+      amountXof: payoutRow.amount_xof,
+      manualProcessingRequired: ['pending', 'processing'].includes(payoutRow.status),
       message: 'Demande de décaissement déjà enregistrée',
     };
   }
 
-  // Select unpaid succeeded payments FIFO (provider shares not yet committed).
-  const { data: candidatePayments } = await supabase
-    .from('payments')
-    .select('id, provider_amount_xof, refunded_amount_xof, amount_xof, created_at')
-    .eq('provider_id', providerProfile.id)
-    .eq('status', 'succeeded')
-    .order('created_at', { ascending: true })
-    .limit(200);
-
-  const { data: committedItems } = await supabase
-    .from('payout_items')
-    .select('payment_id, provider_amount_xof, payouts!inner ( status )')
-    .in('payouts.status', ['pending', 'processing', 'paid']);
-
-  const committedByPayment = new Map<string, number>();
-  for (const item of committedItems ?? []) {
-    const payoutRow = item.payouts as unknown;
-    const payout = Array.isArray(payoutRow) ? payoutRow[0] : payoutRow;
-    if (payout && (payout as { status?: string }).status !== 'failed') {
-      committedByPayment.set(
-        item.payment_id,
-        (committedByPayment.get(item.payment_id) ?? 0) + item.provider_amount_xof,
-      );
-    }
-  }
-
-  const unpaid = (candidatePayments ?? [])
-    .map((p) => ({
-      paymentId: p.id,
-      available: p.provider_amount_xof - (committedByPayment.get(p.id) ?? 0),
-      createdAt: p.created_at,
-    }))
-    .filter((p) => p.available > 0);
-
-  // Allocate FIFO until the requested amount is covered.
-  let remaining = input.amountXof;
-  const items: Array<{ payment_id: string; provider_amount_xof: number }> = [];
-  for (const candidate of unpaid) {
-    if (remaining <= 0) break;
-    const take = Math.min(remaining, candidate.available);
-    items.push({ payment_id: candidate.paymentId, provider_amount_xof: take });
-    remaining -= take;
-  }
-
-  if (remaining > 0) {
-    throw new ConflictError(
-      'Le montant demandé dépasse le total décaissable de vos paiements confirmés',
-    );
-  }
-
-  const { data: payout, error: payoutError } = await supabase
-    .from('payouts')
-    .insert({
-      provider_id: providerProfile.id,
-      amount_xof: input.amountXof,
-      status: 'pending',
-      payment_provider: account.payment_provider ?? 'paydunya',
-      requested_by: input.userId,
-      metadata: { idempotency_key: input.idempotencyKey },
-    })
-    .select('id, status, amount_xof')
-    .single();
-
-  if (payoutError || !payout) {
-    logger.error({ err: payoutError }, 'Failed to create payout');
-    throw new InternalError('Échec de la création du décaissement');
-  }
-
-  await supabase.from('payout_items').insert(
-    items.map((item) => ({
-      payout_id: payout.id,
-      payment_id: item.payment_id,
-      provider_amount_xof: item.provider_amount_xof,
-    })),
-  );
+  const payout = {
+    id: payoutRow.payout_id,
+    status: payoutRow.status,
+    amount_xof: payoutRow.amount_xof,
+  };
 
   // Try automated disbursement (only when the capability is verified).
   const provider = getPaymentProvider(account.payment_provider ?? 'paydunya');
@@ -1254,10 +1426,19 @@ export async function markPayoutFailedByAdmin(
     throw new ConflictError('Ce décaissement a déjà un statut final');
   }
 
-  await supabase
+  const { data: failedRows, error: failError } = await supabase
     .from('payouts')
     .update({ status: 'failed', failure_reason: params.reason })
-    .eq('id', params.payoutId);
+    .eq('id', params.payoutId)
+    .in('status', ['pending', 'processing'])
+    .select('id');
+
+  if (failError) {
+    throw new InternalError('Échec de la mise à jour du décaissement');
+  }
+  if (!failedRows || failedRows.length === 0) {
+    throw new ConflictError('Ce décaissement a déjà un statut final');
+  }
 
   const { data: failedProviderProfile } = await supabase
     .from('provider_profiles')

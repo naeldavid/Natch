@@ -69,7 +69,7 @@ Every privileged admin mutation writes an immutable `admin_audit_logs` row: acto
 - **Helmet** security headers; **CORS** restricted to configured origins.
 - **Rate limiting** per class (auth, search, mutation, webhook, global API).
 - **Request IDs** propagated for traceability.
-- **File uploads** are backend-mediated; verification documents live in a private bucket and are not publicly readable.
+- **File uploads** are NOT yet backend-mediated in this repository: no storage buckets or storage RLS policies are created by migrations, and verification documents currently store a client-supplied `file_path` as metadata. Bucket provisioning, storage policies and signed-URL access must be implemented before production (see [PRODUCTION_AUDIT.md](PRODUCTION_AUDIT.md)).
 
 ## Secrets management
 
@@ -81,5 +81,6 @@ Every privileged admin mutation writes an immutable `admin_audit_logs` row: acto
 
 - **Rate limiting is in-memory** (per-instance). A multi-instance deployment should move to a shared store (e.g. Redis).
 - **APNs push delivery** is an integration point; credentials are not configured in this environment, so push is skipped (in-app notifications are unaffected) and never claimed as delivered.
+- **Storage buckets/policies are not provisioned** in this repository; verification document uploads are metadata-only (see the input-validation section above and [PRODUCTION_AUDIT.md](PRODUCTION_AUDIT.md)).
 - **PayDunya capabilities are unverified** (see [PAYMENT_PROVIDERS.md](PAYMENT_PROVIDERS.md)); refunds/payouts/splits run as manual, audited processes until verified.
 - A production hardening pass (penetration testing, dependency auditing, secrets scanning, OWASP MASVS checklist for the mobile app) remains before launch — tracked in the [ROADMAP](ROADMAP.md).

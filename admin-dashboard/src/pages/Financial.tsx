@@ -185,6 +185,7 @@ const PAYOUT_STATUS_OPTIONS = [
   { value: 'processing', label: 'En traitement' },
   { value: 'paid', label: 'Payés' },
   { value: 'failed', label: 'Échoués' },
+  { value: 'cancelled', label: 'Annulés' },
 ];
 
 function PayoutsTab() {
@@ -403,6 +404,7 @@ function RefundsTab() {
           name="status"
           options={[
             { value: 'pending', label: 'En attente' },
+            { value: 'processing', label: 'En traitement' },
             { value: 'succeeded', label: 'Effectués' },
             { value: 'failed', label: 'Échoués' },
             { value: '', label: 'Tous' },
